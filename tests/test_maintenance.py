@@ -12,7 +12,12 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from src.maintenance import _nth_weekday_date, _window_active_now, get_active_maintenance
+from src.maintenance import (
+    _nth_weekday_date,
+    _window_active_now,
+    describe_windows,
+    get_active_maintenance,
+)
 
 # Ordinals for monthly recurrence tests
 ORDINALS = ["1st", "2nd", "3rd", "4th", "last"]
@@ -747,3 +752,31 @@ def test_following_the_same_weekday_means_a_week_later():
     assert _window_active_now(window, datetime(2026, 7, 16, 12, 0, tzinfo=_CT))
     assert _window_active_now(window, datetime(2026, 7, 21, 12, 0, tzinfo=_CT))
     assert not _window_active_now(window, datetime(2026, 7, 22, 2, 0, tzinfo=_CT))
+
+
+# --- describe_windows -----------------------------------------------------------------
+
+def test_describe_windows_lists_each_window_with_whether_it_is_active():
+    active = {
+        "name": "All day", "start_day": FIXED_NOW_WEEKDAY, "start_time": "00:00",
+        "end_day": FIXED_NOW_WEEKDAY, "end_time": "23:59", "monitors": "all",
+    }
+    over = {
+        "name": "Early", "start_day": FIXED_NOW_WEEKDAY, "start_time": "01:00",
+        "end_day": FIXED_NOW_WEEKDAY, "end_time": "02:00", "tags": ["lab"],
+        "resume": "verify",
+    }
+    config = _make_config([active, over])
+
+    with _frozen_now(FIXED_NOW):
+        windows = describe_windows(config)
+
+    # `resume` is returned with its default for a window that does not write it
+    assert windows == [
+        {**active, "resume": "verify", "active": True},
+        {**over, "active": False},
+    ]
+
+
+def test_describe_windows_is_empty_without_windows():
+    assert describe_windows(_make_config([])) == []

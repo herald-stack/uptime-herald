@@ -36,9 +36,9 @@ const BAR_GAP = 2;
 const BAR_STEP = BAR_WIDTH + BAR_GAP;
 
 // The hover label of each list bar, newest bar first. Every monitor shares
-// them (a label depends only on the hour), so the page and /api/status carry
-// them once instead of once per bar. Assigned as a property, never as markup,
-// so nothing in a label can be read as HTML.
+// them (a label depends only on the hour), so the page and /api/status?bars=true
+// carry them once instead of once per bar. Assigned as a property, never as
+// markup, so nothing in a label can be read as HTML.
 let BAR_LABELS = [];
 
 // -------------------------------------------------------------------------------------
@@ -165,10 +165,10 @@ function updateAggStats(stats) {
     const periodKey = stats.stats_period_key;
 
     const updates = {
-        'sites_up': stats.sites_up,
-        'sites_down': stats.sites_down,
-        'sites_inactive': stats.sites_inactive,
-        'sites_maintenance': stats.sites_maintenance,
+        'monitors_up': stats.monitors_up,
+        'monitors_down': stats.monitors_down,
+        'monitors_inactive': stats.monitors_inactive,
+        'monitors_maintenance': stats.monitors_maintenance,
         'uptime_24h': stats.uptime_pct['24h'] != null ? stats.uptime_pct['24h'].toFixed(UPTIME_DECIMALS) + '%' : '—',
         'uptime_7d': stats.uptime_pct['7d'] != null ? stats.uptime_pct['7d'].toFixed(UPTIME_DECIMALS) + '%' : '—',
         'uptime_30d': stats.uptime_pct['30d'] != null ? stats.uptime_pct['30d'].toFixed(UPTIME_DECIMALS) + '%' : '—',
@@ -185,12 +185,12 @@ function updateAggStats(stats) {
     }
 
     // Toggle down state on the DOWN card
-    const downCard = document.querySelector('[data-stat="sites_down"]')?.closest('.metric-card');
-    if (downCard) downCard.classList.toggle('down', stats.sites_down > 0);
+    const downCard = document.querySelector('[data-stat="monitors_down"]')?.closest('.metric-card');
+    if (downCard) downCard.classList.toggle('down', stats.monitors_down > 0);
 
     // Toggle up state on the UP card (green when all monitors up)
-    const upCard = document.querySelector('[data-stat="sites_up"]')?.closest('.metric-card');
-    if (upCard) upCard.classList.toggle('up', stats.sites_down === 0 && stats.sites_up > 0);
+    const upCard = document.querySelector('[data-stat="monitors_up"]')?.closest('.metric-card');
+    if (upCard) upCard.classList.toggle('up', stats.monitors_down === 0 && stats.monitors_up > 0);
 }
 
 // -------------------------------------------------------------------------------------

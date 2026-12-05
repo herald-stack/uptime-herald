@@ -713,3 +713,32 @@ async def test_pruning_a_check_removes_its_state_change_row():
 
     after = await db.get_checks_paginated(name, page=1, per_page=50, state_changes_only=True)
     assert after["total"] == before["total"] - 1
+
+
+async def test_alert_log_records_pages_prunes_and_goes_with_its_monitor():
+    name = _unique_name("alerts")
+    other = _unique_name("alerts-other")
+    for n in (name, other):
+        await db.save_state(await db.load_state(n, "http"))
+
+    await db.insert_alert_log(name, "down", [("email", True), ("discord", False)])
+    await db.insert_alert_log(name, "recovery", [("discord", True)])
+    await db.insert_alert_log(other, "down", [("ntfy", True)])
+
+    page = await db.get_alerts_paginated(page=1, per_page=2, monitor_name=name)
+    assert page["total"] == 3 and page["total_pages"] == 2
+    assert [a["kind"] for a in page["alerts"]] == ["recovery", "down"]
+    assert page["alerts"][0]["monitor"] == name
+    assert page["alerts"][0]["accepted"] is True
+    assert page["alerts"][1]["accepted"] is False
+
+    everything = await db.get_alerts_paginated(page=1, per_page=1000)
+    assert {a["monitor"] for a in everything["alerts"]} >= {name, other}
+
+    # Old alerts go with the monitor's old checks, and only that monitor's.
+    await db.prune_old_checks(name, retention_days=0)
+    assert (await db.get_alerts_paginated(monitor_name=name))["total"] == 0
+    assert (await db.get_alerts_paginated(monitor_name=other))["total"] == 1
+
+    await db.delete_monitor(other)
+    assert (await db.get_alerts_paginated(monitor_name=other))["total"] == 0

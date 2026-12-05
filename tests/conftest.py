@@ -36,6 +36,115 @@ _DEFAULT_FILES = {  # path in the repository -> path under releases/<version>/
 }
 
 
+@pytest.fixture(autouse=True)
+def _fresh_config_cache():
+    """load_config() reuses an unchanged config. Each test starts with none, so
+    a result never carries over from another test."""
+    from src import config
+
+    config._CONFIG_CACHE.clear()
+    config._THEME_MISSING_LOGGED.clear()
+    yield
+    config._CONFIG_CACHE.clear()
+    config._THEME_MISSING_LOGGED.clear()
+
+
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "raw_alerts: load alerts.yaml as written, with no secrets moved to "
+        "credentials.ini",
+    )
+
+
+def _secrets_of(channel: dict, index: int):
+    """Take the settings that carry a secret out of a push alert and return
+    (label, values), or None when it has none or they cannot be written as text."""
+    from src.config_keys import PUSH_SECRET_KEYS
+
+    ctype = channel.get("type")
+    keys = PUSH_SECRET_KEYS.get(ctype) if isinstance(ctype, str) else None
+    if not keys or "credentials" in channel:
+        return None
+    found = {k: channel[k] for k in keys if k in channel}
+    if not found or not all(
+        isinstance(v, (str, int)) and not isinstance(v, bool) for v in found.values()
+    ):
+        return None  # a value that is not text is left in the alert for the test
+    for k in found:
+        del channel[k]
+    label = f"alert{index}"
+    channel["credentials"] = label
+    return label, {k: str(v) for k, v in found.items()}
+
+
+def _move_alert_secrets_to_credentials(config_path) -> None:
+    """Write the settings of each push alert that carry a token, a key, or a
+    password into credentials.ini, and have the alert name them.
+
+    Those settings are not accepted in alerts.yaml, so a test that loads an
+    alerts.yaml with a token in it would be refused. This writes the files
+    the way a person has to, and leaves the test free to say what it is
+    about. A test of the refusal itself uses the `raw_alerts` marker.
+    """
+    import configparser
+
+    import yaml
+
+    base = Path(config_path).parent
+    alerts_file = base / "alerts.yaml"
+    if not alerts_file.exists():
+        return
+    try:
+        data = yaml.safe_load(alerts_file.read_text(encoding="utf-8"))
+    except (yaml.YAMLError, UnicodeDecodeError):
+        return
+    alerts = data.get("alerts") if isinstance(data, dict) else None
+    channels = alerts.get("push_alerts") if isinstance(alerts, dict) else None
+    if not isinstance(channels, list):
+        return
+    moved = [
+        _secrets_of(channel, i) for i, channel in enumerate(channels)
+        if isinstance(channel, dict)
+    ]
+    sections = dict(m for m in moved if m)
+    if not sections:
+        return
+    alerts_file.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    credentials_file = base / "credentials.ini"
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str  # type: ignore[assignment]
+    if credentials_file.exists():
+        parser.read_string(credentials_file.read_text(encoding="utf-8"))
+    for label, values in sections.items():
+        parser[label] = values
+    with open(credentials_file, "w", encoding="utf-8") as f:
+        parser.write(f)
+
+
+@pytest.fixture(autouse=True)
+def _alert_secrets_in_credentials_ini(request, monkeypatch):
+    """In the configuration tests, load_config() first moves the secrets of the
+    push alerts into credentials.ini (see _move_alert_secrets_to_credentials)."""
+    module = request.module
+    if module.__name__.rsplit(".", 1)[-1] not in {
+        "test_config", "test_config_hardening",
+    }:
+        yield
+        return
+    if request.node.get_closest_marker("raw_alerts"):
+        yield
+        return
+    real = module.load_config
+
+    def load_config(path="config.yaml"):
+        _move_alert_secrets_to_credentials(path)
+        return real(path)
+
+    monkeypatch.setattr(module, "load_config", load_config)
+    yield
+
+
 @pytest.fixture(scope="session", autouse=True)
 def default_files():
     from src.config import VERSION

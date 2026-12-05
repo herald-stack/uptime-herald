@@ -200,7 +200,7 @@ def test_a_telegram_bot_token_in_the_right_shape_is_accepted(tmp_path, token):
     _load(tmp_path, alerts=_push(type="telegram", bot_token=token, chat_id="1"))
 
 
-@pytest.mark.parametrize("token", ["nope", "123456789", "123:", ":abc", "1:a b", "1:a\n", 5])
+@pytest.mark.parametrize("token", ["nope", "123456789", "123:", ":abc", "1:a b"])
 def test_a_telegram_bot_token_in_the_wrong_shape_is_rejected(tmp_path, token):
     with pytest.raises(ConfigError, match="bot_token that is not valid"):
         _load(tmp_path, alerts=_push(type="telegram", bot_token=token, chat_id="1"))
@@ -227,10 +227,8 @@ def test_ntfy_login_and_token_are_accepted(tmp_path):
 @pytest.mark.parametrize("fields,message", [
     ({"username": "a\nb", "password": "x"}, "username with a control character"),
     ({"username": "u", "password": "a\nb"}, "password with a control character"),
-    ({"username": "u", "password": 123}, "password that is not text"),
     ({"token": "a\nb"}, "token with a space or a control character"),
     ({"token": "a b"}, "token with a space or a control character"),
-    ({"token": ["a"]}, "token that is not text"),
     ({"token": "x" * 256}, "token that is too long"),
 ])
 def test_bad_ntfy_login_and_token_are_rejected(tmp_path, fields, message):
@@ -238,18 +236,20 @@ def test_bad_ntfy_login_and_token_are_rejected(tmp_path, fields, message):
         _load(tmp_path, alerts=_push(type="ntfy", url="https://ntfy.sh/t", **fields))
 
 
-def test_a_callmebot_api_key_may_be_written_as_a_number(tmp_path):
+def test_a_callmebot_api_key_of_digits_is_accepted(tmp_path):
     _load(tmp_path, alerts=_push(
         type="callmebot", channel="whatsapp", phone="+15551234567",
         api_key=1234567890,
     ))
 
 
+_BAD_KEY = "api_key with a space, a control character, or a character that is not ASCII"
+
+
 @pytest.mark.parametrize("key,message", [
-    ("a b", "api_key with a space or a control character"),
-    ("a\nb", "api_key with a space or a control character"),
-    (["a"], "api_key that is not text"),
-    (True, "api_key that is not text"),
+    ("a b", _BAD_KEY),
+    ("a\nb", _BAD_KEY),
+    ("ключ", _BAD_KEY),
     ("x" * 129, "api_key that is too long"),
 ])
 def test_a_bad_callmebot_api_key_is_rejected(tmp_path, key, message):
@@ -701,3 +701,83 @@ def test_a_name_that_is_valid_for_its_place_is_never_rejected(tmp_path):
         maintenance=[_window(resume="normal")],
     )
     assert len(config["monitors"]) == 3
+
+
+# --- Secrets of a push alert live in credentials.ini ----------------------------------
+
+_SECRET_ALERTS = [
+    ("discord", {"url": "https://discord.com/api/webhooks/1/SECRET"}, "url"),
+    ("slack", {"url": "https://hooks.slack.com/services/a/b/SECRET"}, "url"),
+    ("mattermost", {"url": "https://mm.example.com/hooks/SECRET"}, "url"),
+    ("rocketchat", {"url": "https://rc.example.com/hooks/a/SECRET"}, "url"),
+    ("generic", {"url": "https://example.com/hook/SECRET"}, "url"),
+    ("telegram", {"bot_token": "1:SECRET", "chat_id": "1"}, "bot_token"),
+    ("ntfy", {"url": "https://ntfy.sh/t", "password": "SECRET"}, "password"),
+    ("ntfy", {"url": "https://ntfy.sh/t", "token": "SECRET"}, "token"),
+    ("ntfy", {"url": "https://ntfy.sh/t", "username": "SECRET"}, "username"),
+    ("callmebot", {"channel": "facebook", "api_key": "SECRET"}, "api_key"),
+]
+
+
+@pytest.mark.raw_alerts
+@pytest.mark.parametrize("ctype,fields,secret", _SECRET_ALERTS)
+def test_a_secret_written_in_alerts_yaml_is_refused(tmp_path, ctype, fields, secret):
+    with pytest.raises(ConfigError) as err:
+        _load(tmp_path, alerts=_push(type=ctype, **fields))
+    message = str(err.value)
+    assert f"has {secret} in alerts.yaml" in message
+    assert "credentials.ini" in message
+    assert "SECRET" not in message
+
+
+@pytest.mark.raw_alerts
+def test_an_alert_takes_its_secrets_from_the_credential_it_names(tmp_path):
+    config = _load(
+        tmp_path,
+        alerts=_push(type="telegram", chat_id="1", credentials="Bot"),
+        files={"credentials.ini": "[bot]\nbot_token = 123:abc\n"},
+    )
+    channel = config["alerts"]["push_alerts"][0]
+    assert channel["bot_token"] == "123:abc"
+    assert "credentials" not in channel
+
+
+@pytest.mark.raw_alerts
+def test_an_alert_that_needs_a_secret_says_to_put_it_in_credentials_ini(tmp_path):
+    with pytest.raises(ConfigError, match=r"put url in credentials.ini"):
+        _load(tmp_path, alerts=_push(type="discord"))
+
+
+@pytest.mark.raw_alerts
+def test_an_alert_naming_a_credential_that_does_not_exist_is_refused(tmp_path):
+    with pytest.raises(ConfigError, match=r"credentials 'nope', which is not a credential"):
+        _load(tmp_path, alerts=_push(type="discord", credentials="nope"))
+
+
+@pytest.mark.raw_alerts
+def test_a_credential_with_a_setting_the_alert_does_not_take_is_refused(tmp_path):
+    with pytest.raises(ConfigError, match=r"has the setting 'username', which this alert does not take"):
+        _load(
+            tmp_path,
+            alerts=_push(type="discord", credentials="hook"),
+            files={"credentials.ini": "[hook]\nurl = https://discord.com/api/webhooks/1/a\nusername = u\n"},
+        )
+
+
+@pytest.mark.raw_alerts
+def test_a_credential_used_by_an_alert_is_not_reported_as_unused(tmp_path, caplog):
+    with caplog.at_level(logging.WARNING, logger="src.config"):
+        _load(
+            tmp_path,
+            alerts=_push(type="discord", credentials="hook"),
+            files={"credentials.ini": "[hook]\nurl = https://discord.com/api/webhooks/1/a\n"},
+        )
+    assert "not used by any monitor or alert" not in caplog.text
+
+
+@pytest.mark.raw_alerts
+def test_a_credential_used_by_nothing_is_reported_once(tmp_path, caplog):
+    with caplog.at_level(logging.WARNING, logger="src.config"):
+        _load(tmp_path, files={"credentials.ini": "[spare]\nurl = x\n"})
+    assert "[spare]" in caplog.text
+    assert "not used by any monitor or alert" in caplog.text

@@ -688,3 +688,145 @@ async def test_pruning_a_check_removes_its_state_change_row():
 
     after = await db.get_checks_paginated(name, page=1, per_page=50, state_changes_only=True)
     assert after["total"] == before["total"] - 1
+
+
+async def test_second_init_schema_prints_no_driver_warnings():
+    """Starting against a database that already has its tables must not make
+    the driver print "already exists" warnings. The fixture has already run
+    init_schema() once, so this is the second run."""
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        await db.init_schema()
+
+    messages = [str(w.message) for w in caught]
+    assert not [m for m in messages if "already exists" in m or "Duplicate key" in m]
+
+
+async def _total_checks() -> int:
+    return (await db.get_all_checks_paginated(page=1, per_page=1))["total"]
+
+
+async def _real_row_count() -> int:
+    async with db._pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("SELECT COUNT(*) FROM checks")
+            return (await cur.fetchone())[0]
+
+
+async def test_total_of_all_checks_follows_inserts_prunes_and_deleted_monitors():
+    """The total in the list of all checks comes from the counter, so it has to
+    move with every way a check row appears or disappears."""
+    name = _unique_name("total")
+    await db.save_state(await db.load_state(name, "http"))
+    start = await _total_checks()
+
+    for minute in range(5):
+        await db.insert_check(
+            monitor_name=name,
+            check_time=f"2020-01-01T00:0{minute}:00+00:00",
+            status="up", is_up=True, response_ms=10.0,
+        )
+    assert await _total_checks() == start + 5
+
+    await db.prune_old_checks(name, retention_days=30)
+    assert await _total_checks() == start
+
+    for minute in range(3):
+        await db.insert_check(
+            monitor_name=name, check_time=_now_iso(-minute),
+            status="up", is_up=True, response_ms=10.0,
+        )
+    assert await _total_checks() == start + 3
+
+    await db.delete_monitor(name)
+    assert await _total_checks() == start
+    assert await _total_checks() == await _real_row_count()
+
+
+async def test_many_checks_recorded_at_once_all_succeed_and_are_all_counted():
+    """Every check updates the one counter row. MariaDB 11.6 and newer fail an
+    update to a row another transaction changed after this one's first read
+    (error 1020), so this runs many transactions at the same time."""
+    import asyncio
+
+    names = [_unique_name(f"conc{i}") for i in range(40)]
+    start = await _total_checks()
+
+    async def record(name):
+        state = await db.load_state(name, "http")
+        async with db.transaction() as conn:
+            await db.save_state(state, conn=conn)
+            await db.insert_check(
+                monitor_name=name, check_time=_now_iso(), status="200",
+                is_up=True, response_ms=10.0, conn=conn,
+            )
+
+    for _ in range(3):
+        results = await asyncio.gather(
+            *(record(n) for n in names), return_exceptions=True
+        )
+        assert [r for r in results if isinstance(r, Exception)] == []
+
+    assert await _total_checks() == start + 120
+    assert await _total_checks() == await _real_row_count()
+
+
+async def test_a_check_that_fails_to_insert_is_not_counted():
+    """The counter is updated before the insert, so a failed insert (here, a
+    monitor that does not exist) has to take the count back with it."""
+    start = await _total_checks()
+    with pytest.raises(Exception):
+        await db.insert_check(
+            monitor_name=_unique_name("missing"), check_time=_now_iso(),
+            status="up", is_up=True, response_ms=10.0,
+        )
+    assert await _total_checks() == start
+
+
+async def test_a_missing_counter_is_rebuilt_from_the_table_on_the_next_start():
+    """A database from before the counter table existed has checks and no
+    counter row. init_schema() counts them once."""
+    name = _unique_name("recount")
+    await db.save_state(await db.load_state(name, "http"))
+    await db.insert_check(
+        monitor_name=name, check_time=_now_iso(),
+        status="up", is_up=True, response_ms=10.0,
+    )
+    async with db._pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("DELETE FROM check_total")
+
+    await db.init_schema()
+
+    assert await _total_checks() == await _real_row_count()
+
+
+async def test_alert_log_records_pages_prunes_and_goes_with_its_monitor():
+    name = _unique_name("alerts")
+    other = _unique_name("alerts-other")
+    for n in (name, other):
+        await db.save_state(await db.load_state(n, "http"))
+
+    await db.insert_alert_log(name, "down", [("email", True), ("discord", False)])
+    await db.insert_alert_log(name, "recovery", [("discord", True)])
+    await db.insert_alert_log(other, "down", [("ntfy", True)])
+
+    page = await db.get_alerts_paginated(page=1, per_page=2, monitor_name=name)
+    assert page["total"] == 3 and page["total_pages"] == 2
+    assert [a["kind"] for a in page["alerts"]] == ["recovery", "down"]
+    assert page["alerts"][0]["monitor"] == name
+    assert page["alerts"][0]["accepted"] is True
+    assert page["alerts"][1]["accepted"] is False
+
+    everything = await db.get_alerts_paginated(page=1, per_page=1000)
+    assert {a["monitor"] for a in everything["alerts"]} >= {name, other}
+
+    # Old alerts go with the monitor's old checks, and only that monitor's.
+    await db.prune_old_checks(name, retention_days=0)
+    assert (await db.get_alerts_paginated(monitor_name=name))["total"] == 0
+    assert (await db.get_alerts_paginated(monitor_name=other))["total"] == 1
+
+    await db.delete_monitor(other)
+    assert (await db.get_alerts_paginated(monitor_name=other))["total"] == 0

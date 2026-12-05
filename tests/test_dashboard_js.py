@@ -362,7 +362,7 @@ def test_update_monitor_list_desktop_list_shows_only_what_fits(js_page):
 
 def _agg_stats_dom():
     keys = [
-        "sites_up", "sites_down", "sites_inactive", "sites_maintenance",
+        "monitors_up", "monitors_down", "monitors_inactive", "monitors_maintenance",
         "uptime_24h", "uptime_7d", "uptime_30d", "uptime_period",
         "latency_24h", "latency_7d", "latency_30d", "latency_period",
     ]
@@ -381,14 +381,14 @@ def test_update_agg_stats_populates_values(js_page):
         "(stats) => updateAggStats(stats)",
         {
             "stats_period_key": "90d",
-            "sites_up": 8, "sites_down": 2, "sites_inactive": 1,
-            "sites_maintenance": 0,
+            "monitors_up": 8, "monitors_down": 2, "monitors_inactive": 1,
+            "monitors_maintenance": 0,
             "uptime_pct": {"24h": 99.5, "7d": 98.1, "30d": 97.0, "90d": 96.4},
             "avg_latency": {"24h": 42, "7d": 45, "30d": 50, "90d": 55},
         },
     )
 
-    assert js_page.query_selector('[data-stat="sites_down"]').inner_text() == "2"
+    assert js_page.query_selector('[data-stat="monitors_down"]').inner_text() == "2"
     # UPTIME_DECIMALS/LATENCY_DECIMALS default to 2/1 (see js_page fixture) --
     # matches the real templates' config.py defaults.
     assert js_page.query_selector('[data-stat="uptime_24h"]').inner_text() == "99.50%"
@@ -402,14 +402,14 @@ def test_update_agg_stats_toggles_down_card_class(js_page):
     js_page.evaluate(
         "(stats) => updateAggStats(stats)",
         {
-            "stats_period_key": "90d", "sites_up": 5, "sites_down": 1,
-            "sites_inactive": 0, "sites_maintenance": 0,
+            "stats_period_key": "90d", "monitors_up": 5, "monitors_down": 1,
+            "monitors_inactive": 0, "monitors_maintenance": 0,
             "uptime_pct": {"24h": 0, "7d": 0, "30d": 0, "90d": 0},
             "avg_latency": {"24h": 0, "7d": 0, "30d": 0, "90d": 0},
         },
     )
 
-    down_card = js_page.query_selector('[data-stat="sites_down"]')
+    down_card = js_page.query_selector('[data-stat="monitors_down"]')
     card = down_card.evaluate_handle("el => el.closest('.metric-card')")
     assert "down" in card.evaluate("el => el.className")
 

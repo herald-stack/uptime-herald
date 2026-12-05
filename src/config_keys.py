@@ -58,7 +58,7 @@ EMAIL_KEYS = (
 )
 RECIPIENT_KEYS = ("to", "monitors", "tags", "enabled", "system")
 
-PUSH_COMMON_KEYS = ("type", "enabled", "monitors", "tags", "system")
+PUSH_COMMON_KEYS = ("type", "enabled", "monitors", "tags", "system", "credentials")
 PUSH_TYPE_KEYS = {
     "discord": ("url",),
     "mattermost": ("url",),
@@ -69,6 +69,20 @@ PUSH_TYPE_KEYS = {
     "telegram": ("bot_token", "chat_id"),
     "ntfy": ("url", "username", "password", "token", "priority"),
     "callmebot": ("channel", "phone", "api_key"),
+}
+# The settings of a push alert that carry a token, a key, or a password. They are
+# written in credentials.ini, never in alerts.yaml: the alert names a credential
+# with `credentials`, and the credential's settings are added to the alert.
+PUSH_SECRET_KEYS = {
+    "discord": ("url",),
+    "mattermost": ("url",),
+    "rocketchat": ("url",),
+    "rocket.chat": ("url",),
+    "slack": ("url",),
+    "generic": ("url",),
+    "telegram": ("bot_token",),
+    "ntfy": ("username", "password", "token"),
+    "callmebot": ("api_key",),
 }
 # A CallMeBot alert takes only the settings its delivery method uses.
 CALLMEBOT_CHANNEL_KEYS = {

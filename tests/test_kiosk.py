@@ -62,8 +62,8 @@ def test_kiosk_has_aggregate_stats(mock_db):
     response = client.get("/kiosk")
     assert response.status_code == 200
     assert "agg-stats" in response.text
-    assert "sites_up" in response.text
-    assert "sites_down" in response.text
+    assert "monitors_up" in response.text
+    assert "monitors_down" in response.text
 
 
 def test_kiosk_has_monitor_list(mock_db):

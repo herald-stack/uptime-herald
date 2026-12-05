@@ -32,6 +32,7 @@ Environment variables:
 
 import json
 import logging
+import warnings
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
@@ -144,6 +145,11 @@ CREATE TABLE IF NOT EXISTS checks (
 -- Without it that is a sort of the whole table on every request.
 CREATE INDEX IF NOT EXISTS idx_check_time ON checks (check_time);
 
+-- The check at startup for rows that still need is_up looks for NULL values.
+-- Maintenance and inactive log rows keep NULL on purpose, so without this index
+-- that check reads the whole table on every start.
+CREATE INDEX IF NOT EXISTS idx_check_is_up ON checks (is_up, status);
+
 -- The checks that belong in the "state changes" check log (the default view),
 -- recorded by insert_check() as each check arrives: the first check of a
 -- monitor, one whose health differs from the previous check's, or one made
@@ -194,6 +200,35 @@ CREATE TABLE IF NOT EXISTS check_hourly (
     CONSTRAINT fk_hourly_monitor
         FOREIGN KEY (monitor_name) REFERENCES monitors(name)
         ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- One row for each alert channel the app tried for a monitor: when, which kind of
+-- alert (down, recovery, or reminder), the channel, and whether the service
+-- accepted it. Accepted means the message left the app successfully, not that
+-- anyone saw it. Rows go with their monitor (ON DELETE CASCADE) and with the
+-- monitor's old checks (prune_old_checks).
+CREATE TABLE IF NOT EXISTS alert_log (
+    id            BIGINT       NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    sent_at       DATETIME(3)  NOT NULL,
+    monitor_name  VARCHAR(255) NOT NULL,
+    kind          VARCHAR(20)  NOT NULL,
+    channel       VARCHAR(40)  NOT NULL,
+    accepted      BOOLEAN      NOT NULL,
+    INDEX idx_alert_time (sent_at),
+    INDEX idx_alert_monitor_time (monitor_name, sent_at),
+    CONSTRAINT fk_alert_monitor
+        FOREIGN KEY (monitor_name) REFERENCES monitors(name)
+        ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- The number of rows in checks, kept as one row so the list of all checks can
+-- show its total without counting a table that can hold millions of rows
+-- (InnoDB has no stored row count, so COUNT(*) reads the whole table).
+-- insert_check() adds one, prune_old_checks() and delete_monitor() subtract
+-- the rows they delete, in the same transaction as the change.
+CREATE TABLE IF NOT EXISTS check_total (
+    id     TINYINT NOT NULL PRIMARY KEY,
+    total  BIGINT  NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 """
 
@@ -297,10 +332,26 @@ async def init_schema() -> None:
         raise RuntimeError("DB pool not initialised -- call init_pool() first")
     async with _pool.acquire() as conn:
         async with conn.cursor() as cur:
-            for statement in SCHEMA_SQL.strip().split(";"):
-                stmt = statement.strip()
-                if stmt:
-                    await cur.execute(stmt)
+            # CREATE ... IF NOT EXISTS on something that already exists is
+            # answered with a harmless note, which the driver turns into a
+            # Python warning on every start. Those warnings are ignored for
+            # these statements only, on the client side, so it works the same
+            # on every MariaDB version.
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", aiomysql.Warning)
+                for statement in SCHEMA_SQL.strip().split(";"):
+                    stmt = statement.strip()
+                    if stmt:
+                        await cur.execute(stmt)
+            # The counter is set from the table once, the first time the
+            # table exists. A database with millions of checks takes a moment
+            # here on that first start, and never again.
+            await cur.execute("SELECT total FROM check_total WHERE id = 1")
+            if await cur.fetchone() is None:
+                await cur.execute(
+                    "INSERT IGNORE INTO check_total (id, total) "
+                    "SELECT 1, COUNT(*) FROM checks"
+                )
             # Add state_changed column if missing (migration for existing DBs)
             try:
                 await cur.execute(
@@ -646,9 +697,25 @@ async def insert_check(
     """
     if _pool is None and conn is None:
         raise RuntimeError("DB pool not initialised")
+    if conn is None:
+        # The counter is updated first, so on its own connection the insert
+        # needs a transaction too, or a failed insert would leave the counter
+        # one too high.
+        async with transaction() as own:
+            await insert_check(
+                monitor_name, check_time, status, is_up, response_ms,
+                error, details, conn=own,
+            )
+        return
     dt = _iso_to_dt(check_time)
     details_json = json.dumps(details) if details else None
     async with _cursor(conn) as cur:
+        # First, before this transaction reads anything. Every check updates
+        # this one row, and MariaDB 11.6 and newer refuse an update to a row
+        # that another transaction changed after this one's first read
+        # (error 1020). Updating first makes concurrent checks wait for the
+        # row lock instead.
+        await cur.execute("UPDATE check_total SET total = total + 1 WHERE id = 1")
         # The monitor's previous check, for the state-change log (below).
         await cur.execute(
             "SELECT is_up FROM checks WHERE monitor_name = %s "
@@ -861,8 +928,12 @@ async def get_all_checks_paginated(
                     (per_page, offset),
                 )
             else:
-                await cur.execute("SELECT COUNT(*) AS cnt FROM checks")
-                total = (await cur.fetchone())["cnt"]
+                await cur.execute("SELECT total AS cnt FROM check_total WHERE id = 1")
+                row = await cur.fetchone()
+                if row is None:
+                    await cur.execute("SELECT COUNT(*) AS cnt FROM checks")
+                    row = await cur.fetchone()
+                total = row["cnt"]
 
                 await cur.execute(
                     """
@@ -1015,29 +1086,118 @@ async def get_uptime_pct_many(
 
 
 # --------------------------------------------------------------------------------------
+async def _subtract_from_check_total(cur, deleted: int) -> None:
+    """Take the rows just deleted from checks off the counter (see check_total)."""
+    await cur.execute(
+        "UPDATE check_total SET total = GREATEST(total - %s, 0) WHERE id = 1",
+        (deleted,),
+    )
+
+
+# --------------------------------------------------------------------------------------
 async def prune_old_checks(monitor_name: str, retention_days: int) -> None:
     """Delete checks older than retention_days for a monitor."""
     if _pool is None:
         raise RuntimeError("DB pool not initialised")
     cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
     async with _pool.acquire() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute(
-                "DELETE FROM checks WHERE monitor_name = %s AND check_time < %s",
-                (monitor_name, cutoff),
-            )
-            # The hour the cutoff falls in stays: part of it is still in
-            # `checks`, and the summary should keep the whole hour's counts.
-            await cur.execute(
-                "DELETE FROM check_hourly "
-                "WHERE monitor_name = %s AND hour_start < %s",
-                (monitor_name, hour_floor(cutoff)),
-            )
+        # One transaction, so the counter never disagrees with the table.
+        await conn.begin()
+        try:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "DELETE FROM checks WHERE monitor_name = %s AND check_time < %s",
+                    (monitor_name, cutoff),
+                )
+                deleted = cur.rowcount
+                # The hour the cutoff falls in stays: part of it is still in
+                # `checks`, and the summary should keep the whole hour's counts.
+                await cur.execute(
+                    "DELETE FROM check_hourly "
+                    "WHERE monitor_name = %s AND hour_start < %s",
+                    (monitor_name, hour_floor(cutoff)),
+                )
+                await cur.execute(
+                    "DELETE FROM alert_log WHERE monitor_name = %s AND sent_at < %s",
+                    (monitor_name, cutoff),
+                )
+                if deleted:
+                    await _subtract_from_check_total(cur, deleted)
+        except BaseException:
+            await conn.rollback()
+            raise
+        else:
+            await conn.commit()
     logger.debug(
         "Pruned checks older than %s for '%s'", cutoff, monitor_name
     )
 
 
+
+
+# --------------------------------------------------------------------------------------
+async def insert_alert_log(
+    monitor_name: str, kind: str, results: list[tuple[str, bool]]
+) -> None:
+    """Record the channels tried for one alert: (channel, accepted) for each."""
+    if _pool is None:
+        raise RuntimeError("DB pool not initialised")
+    now = datetime.now(timezone.utc)
+    async with _pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            for channel, accepted in results:
+                await cur.execute(
+                    "INSERT INTO alert_log "
+                    "(sent_at, monitor_name, kind, channel, accepted) "
+                    "VALUES (%s, %s, %s, %s, %s)",
+                    (now, monitor_name, kind, channel, bool(accepted)),
+                )
+
+
+# --------------------------------------------------------------------------------------
+async def get_alerts_paginated(
+    page: int = 1, per_page: int = 25, monitor_name: str | None = None,
+) -> dict:
+    """Return a page of the alert log, newest first, for one monitor or all.
+
+    Returns:
+        {"alerts": [...], "total": int, "page": int,
+         "per_page": int, "total_pages": int}
+    """
+    if _pool is None:
+        raise RuntimeError("DB pool not initialised")
+    page = max(1, page)
+    offset = (page - 1) * per_page
+    where = "WHERE monitor_name = %s" if monitor_name is not None else ""
+    args = (monitor_name,) if monitor_name is not None else ()
+    async with _pool.acquire() as conn:
+        async with conn.cursor(aiomysql.DictCursor) as cur:
+            await cur.execute(f"SELECT COUNT(*) AS cnt FROM alert_log {where}", args)
+            total = (await cur.fetchone())["cnt"]
+            await cur.execute(
+                "SELECT sent_at, monitor_name, kind, channel, accepted "
+                f"FROM alert_log {where} "
+                "ORDER BY sent_at DESC, id DESC LIMIT %s OFFSET %s",
+                (*args, per_page, offset),
+            )
+            rows = await cur.fetchall()
+    alerts = [
+        {
+            "time": _dt_to_iso(row["sent_at"]),
+            "monitor": row["monitor_name"],
+            "kind": row["kind"],
+            "channel": row["channel"],
+            "accepted": bool(row["accepted"]),
+        }
+        for row in rows
+    ]
+    return {
+        "alerts": alerts,
+        "total": total,
+        "page": page,
+        "per_page": per_page,
+        "total_pages": max(1, (total + per_page - 1) // per_page),
+    }
 
 
 # --------------------------------------------------------------------------------------
@@ -1062,8 +1222,21 @@ async def delete_monitor(name: str) -> None:
     if _pool is None:
         raise RuntimeError("DB pool not initialised")
     async with _pool.acquire() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute("DELETE FROM monitors WHERE name = %s", (name,))
+        await conn.begin()
+        try:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT COUNT(*) FROM checks WHERE monitor_name = %s", (name,)
+                )
+                row = await cur.fetchone()
+                await cur.execute("DELETE FROM monitors WHERE name = %s", (name,))
+                if row and row[0]:
+                    await _subtract_from_check_total(cur, row[0])
+        except BaseException:
+            await conn.rollback()
+            raise
+        else:
+            await conn.commit()
     logger.info(
         "Deleted monitor '%s' and associated checks (config removal cleanup)",
         name,

@@ -8,6 +8,7 @@ config.py - Loads and validates the configuration files.
 import configparser
 import copy
 import functools
+import hashlib
 import ipaddress
 import logging
 import math
@@ -22,11 +23,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 
-from src.config_keys import find_unknown_settings
+from src.config_keys import PUSH_SECRET_KEYS, find_unknown_settings
 from src.hostnames import to_dns_name
 from src.i18n import DOMAIN, LOCALES_DIR
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 
 logger = logging.getLogger(__name__)
 
@@ -92,8 +93,6 @@ DEFAULTS = {
     "maintenance": [],
 }
 
-_ENV_VAR_RE = re.compile(r"\$\{(\w+)\}")
-
 # --- Maintenance-window vocabulary ----------------------------------------------------
 #
 # Defined here rather than in maintenance.py so config validation and
@@ -121,27 +120,6 @@ FOLLOWING_PATTERN_RE = re.compile(r"^following\s+(\w+)$", re.IGNORECASE)
 _WEEKDAY_NAMES = frozenset(WEEKDAYS)
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-
-
-# --------------------------------------------------------------------------------------
-def _substitute_env_vars(value):
-    """Recursively substitute ${VAR} patterns in strings."""
-    if isinstance(value, str):
-        def replacer(match):
-            var_name = match.group(1)
-            val = os.environ.get(var_name)
-            if val is None:
-                raise ConfigError(
-                    f"Environment variable '{var_name}' referenced in config "
-                    f"but not set."
-                )
-            return val
-        return _ENV_VAR_RE.sub(replacer, value)
-    elif isinstance(value, dict):
-        return {k: _substitute_env_vars(v) for k, v in value.items()}
-    elif isinstance(value, list):
-        return [_substitute_env_vars(item) for item in value]
-    return value
 
 
 # Global settings that must be numeric (minutes/seconds/day counts).
@@ -277,9 +255,7 @@ def _coerce_numeric(value, field_label):
             number = float(value) if "." in value else int(value)
         except ValueError:
             raise ConfigError(
-                f"'{field_label}' must be a number, got {value!r} "
-                f"(this often happens with ${{ENV_VAR}} substitution — "
-                f"check the referenced environment variable's value)"
+                f"'{field_label}' must be a number, got {value!r}"
             )
         return _require_finite(number, field_label)
     raise ConfigError(f"'{field_label}' must be a number, got {type(value).__name__}")
@@ -324,9 +300,9 @@ _BOOLEAN_MONITOR_FIELDS = ("active", "retry_on_up", "verify_ssl")
 def _coerce_boolean(value, field_label):
     """Return a bool, or raise ConfigError if the value isn't true or false.
 
-    The text "true" and "false" (any capitalization) are accepted because
-    ${ENV_VAR} substitution always produces text, the same reason
-    _coerce_numeric accepts numeric text.
+    The text "true" and "false" (any capitalization) are accepted because a
+    value written in quotes is text, the same reason _coerce_numeric accepts
+    numeric text.
     """
     if isinstance(value, bool):
         return value
@@ -337,8 +313,7 @@ def _coerce_boolean(value, field_label):
 
 # --------------------------------------------------------------------------------------
 def _validate_boolean_fields(config: dict) -> None:
-    """Coerce and check the on/off settings in place, after env var
-    substitution."""
+    """Coerce and check the on/off settings in place."""
     global_cfg = config.get("global", {})
     for field in _BOOLEAN_GLOBAL_FIELDS:
         if field in global_cfg:
@@ -668,7 +643,7 @@ def _validate_retention_rules(config: dict) -> None:
 
 # --------------------------------------------------------------------------------------
 def _validate_numeric_fields(config: dict) -> None:
-    """Validate and coerce numeric fields in-place, after env var substitution.
+    """Validate and coerce numeric fields in-place.
 
     Raises ConfigError with a specific field name on the first bad value
     found, rather than letting a bad type reach arithmetic deep in the
@@ -691,7 +666,7 @@ def _validate_numeric_fields(config: dict) -> None:
 # --------------------------------------------------------------------------------------
 def _validate_decimal_fields(config: dict) -> None:
     """Validate global.uptime_decimals/latency_decimals are non-negative
-    integers within range, after env var substitution.
+    integers within range.
 
     Unlike _NUMERIC_GLOBAL_FIELDS (which just needs a number), these two
     are used as a round()/format() precision argument -- a float, a
@@ -703,8 +678,8 @@ def _validate_decimal_fields(config: dict) -> None:
         if field not in global_cfg:
             continue
         value = global_cfg[field]
-        # ${ENV_VAR} substitution always yields a string (see the numeric
-        # coercion above) -- accept a clean integer string the same way,
+        # A value written in quotes is text (see the numeric coercion
+        # above) -- accept a clean integer string the same way,
         # but don't allow "2.5" through: str.isdigit() rejects the dot.
         if isinstance(value, str) and value.isdigit():
             value = int(value)
@@ -1059,12 +1034,14 @@ _CREDENTIAL_KEYS = ("username", "password")
 
 # --------------------------------------------------------------------------------------
 def _load_credentials_file(path: Path) -> dict:
-    """Read credentials.ini into {label: {"username": ..., "password": ...}}.
+    """Read credentials.ini into {label: {setting: value}}.
 
-    A missing file is an empty result. Every credential needs both keys written
-    out, and nothing else is accepted in a section. A value may be empty
-    (some services take an API key as the username and require no password), but
-    the key has to be there, so a forgotten line is still caught.
+    A missing file is an empty result. A label holds the settings of whatever
+    uses it. A monitor takes a username and a password (see
+    _check_monitor_credential), and a push alert takes the settings of its
+    channel that carry a token, a key, or a password (see
+    _resolve_push_alert_credentials). What a label holds is checked where it is
+    used, so a label nothing uses is only reported as unused.
     """
     if not path.exists():
         return {}
@@ -1098,7 +1075,7 @@ def _load_credentials_file(path: Path) -> dict:
         where = f" near line {line}" if line else ""
         raise ConfigError(
             f"{CREDENTIALS_FILE} is not valid{where}: each credential is a [label] "
-            f"line followed by username = ... and password = ... lines"
+            f"line followed by setting = value lines"
         ) from None
     credentials = {}
     written: dict[str, str] = {}
@@ -1111,7 +1088,7 @@ def _load_credentials_file(path: Path) -> dict:
                 f"the same label — labels are not case sensitive"
             )
         written[key] = label
-        credentials[key] = _credential_values(label, dict(parser.items(label)))
+        credentials[key] = dict(parser.items(label))
     return credentials
 
 
@@ -1137,13 +1114,14 @@ def _check_credential_label(label: str) -> None:
 
 
 # --------------------------------------------------------------------------------------
-def _credential_values(label: str, values: dict) -> dict:
-    """Check one credential's settings and return its username and password."""
+def _check_monitor_credential(label: str, values: dict) -> dict:
+    """Check the credential a monitor uses and return its username and password."""
     unknown = sorted(set(values) - set(_CREDENTIAL_KEYS))
     if unknown:
         raise ConfigError(
-            f"{CREDENTIALS_FILE} [{label}] has an unknown setting "
-            f"{unknown[0]!r} — only username and password are accepted"
+            f"{CREDENTIALS_FILE} [{label}] is used by a monitor and has the "
+            f"setting {unknown[0]!r} — a monitor's credential takes only "
+            f"username and password"
         )
     missing = [k for k in _CREDENTIAL_KEYS if k not in values]
     if missing:
@@ -1169,22 +1147,24 @@ _UNUSED_CREDENTIAL_WARNED: set[str] = set()
 
 
 # --------------------------------------------------------------------------------------
-def _warn_unused_credentials(config: dict) -> None:
-    """Log a warning for each credential in credentials.ini that no monitor uses.
+def _warn_unused_credentials(config: dict, used_by_alerts: set[str]) -> None:
+    """Log a warning for each credential in credentials.ini that no monitor or
+    push alert uses.
 
     Not an error: a credential may be waiting for a monitor or left over from one
     that was removed. The warning names the label and never shows the
     username or password.
     """
     used = {m["credentials"] for m in config["monitors"] if "credentials" in m}
+    used |= used_by_alerts
     for label in config["credentials"]:
         if label in used:
             _UNUSED_CREDENTIAL_WARNED.discard(label)
         elif label not in _UNUSED_CREDENTIAL_WARNED:
             _UNUSED_CREDENTIAL_WARNED.add(label)
             logger.warning(
-                "The credential [%s] in %s is not used by any monitor. Remove it, "
-                "or name it with 'credentials' on a monitor.",
+                "The credential [%s] in %s is not used by any monitor or alert. "
+                "Remove it, or name it with 'credentials' on a monitor or an alert.",
                 label, CREDENTIALS_FILE,
             )
 
@@ -1217,6 +1197,7 @@ def _validate_monitor_credentials(monitor: dict, credentials: dict) -> None:
             f"Monitor '{name}' uses credentials '{label}', which is not a "
             f"credential in {CREDENTIALS_FILE}"
         )
+    _check_monitor_credential(label, credentials[label.lower()])
     # Labels are not case sensitive. Stored lowercase, like the labels in
     # credentials.ini, so the lookups in main.py and the unused check match.
     monitor["credentials"] = label.lower()
@@ -1896,8 +1877,8 @@ def _validate_email_alert_config(email_cfg: dict) -> None:
             "'alerts.email.smtp_host' must be a hostname or a full IP address "
             f"such as smtp.example.com, got {email_cfg['smtp_host']!r}"
         )
-    # ${ENV_VAR} substitution yields text, so a port written that way ("587")
-    # is converted to a number first.
+    # A port written in quotes ("587") is text, and is converted to a number
+    # first.
     port = _coerce_numeric(email_cfg["smtp_port"], "alerts.email.smtp_port")
     if not isinstance(port, int) or not 1 <= port <= 65535:
         raise ConfigError(
@@ -1964,7 +1945,12 @@ def _validate_callmebot_channel(index: int, channel: dict) -> None:
         raise ConfigError(
             f"alerts.push_alerts[{index}] (type 'callmebot', channel "
             f"{value!r}) is missing required field(s): "
-            f"{', '.join(missing)} — set them in alerts.yaml"
+            f"{', '.join(missing)} — "
+            + (
+                f"put api_key in {CREDENTIALS_FILE} and name that credential with "
+                f"'credentials'" if "api_key" in missing
+                else "set them in alerts.yaml"
+            )
         )
     if value in ("whatsapp", "signal"):
         _check_callmebot_phone(index, channel["phone"], value == "signal")
@@ -2056,12 +2042,9 @@ _TELEGRAM_CHAT_ID_RE = re.compile(r"-?[0-9]+|@[A-Za-z0-9_]{5,32}")
 
 # --------------------------------------------------------------------------------------
 def _check_secret_text(label: str, name: str, value, *, spaces: bool) -> None:
-    """Raise unless `value` is text with no control characters (and, unless
-    `spaces`, no whitespace at all), at most 255 characters."""
-    if not isinstance(value, str):
-        raise ConfigError(
-            f"{label} has a {name} that is not text — put it in quotes"
-        )
+    """Raise unless `value` has no control characters (and, unless `spaces`, no
+    whitespace at all), at most 255 characters. The value is read from
+    credentials.ini, so it is always text."""
     if _has_control_character(value) or (
         not spaces and any(c.isspace() for c in value)
     ):
@@ -2080,7 +2063,7 @@ def _check_secret_text(label: str, name: str, value, *, spaces: bool) -> None:
 # --------------------------------------------------------------------------------------
 def _check_telegram_credentials(label: str, channel: dict) -> None:
     token = channel["bot_token"]
-    if not isinstance(token, str) or not _TELEGRAM_TOKEN_RE.fullmatch(token):
+    if not _TELEGRAM_TOKEN_RE.fullmatch(token):
         raise ConfigError(
             f"{label} has a bot_token that is not valid — it looks like "
             f"123456789:ABCdef... (digits, a colon, then letters, digits, "
@@ -2107,17 +2090,18 @@ def _check_ntfy_credentials(label: str, channel: dict) -> None:
 
 
 # --------------------------------------------------------------------------------------
-def _check_callmebot_api_key(label: str, key) -> None:
-    """The key may be written as a number, since that is what it looks like."""
-    if isinstance(key, bool) or not isinstance(key, (str, int)):
+def _check_callmebot_api_key(label: str, key: str) -> None:
+    """The key is read from credentials.ini, so it is always text."""
+    text = key
+    if (
+        not text
+        or any(c.isspace() for c in text)
+        or _has_control_character(text)
+        or not text.isascii()
+    ):
         raise ConfigError(
-            f"{label} has an api_key that is not text — put it in quotes"
-        )
-    text = str(key)
-    if not text or any(c.isspace() for c in text) or _has_control_character(text):
-        raise ConfigError(
-            f"{label} has an api_key with a space or a control character "
-            f"in it, which is not valid"
+            f"{label} has an api_key with a space, a control character, or a "
+            f"character that is not ASCII in it, which is not valid"
         )
     if len(text) > 128:
         raise ConfigError(
@@ -2136,6 +2120,63 @@ def _validate_push_alert_credentials(index: int, ctype: str, channel: dict) -> N
         _check_ntfy_credentials(label, channel)
     elif ctype == "callmebot" and "api_key" in channel:
         _check_callmebot_api_key(label, channel["api_key"])
+
+
+# --------------------------------------------------------------------------------------
+def _resolve_push_alert_credentials(alerts_cfg: dict, credentials: dict) -> set[str]:
+    """Add each push alert's credential to the alert, and return the labels used.
+
+    The settings that carry a token, a key, or a password (PUSH_SECRET_KEYS) are
+    written in credentials.ini and never in alerts.yaml, so alerts.yaml can be
+    shared, kept in version control, or edited by someone else without giving
+    anything away. An alert names its credential with `credentials`, and the
+    credential's settings are added to the alert as if they had been written
+    in it. An alert that is not valid is left for _validate_push_alert_channels
+    to report. No message here repeats a value.
+    """
+    used: set[str] = set()
+    channels = alerts_cfg.get("push_alerts", [])
+    if not isinstance(channels, list):
+        return used
+    for i, channel in enumerate(channels):
+        if not isinstance(channel, dict):
+            continue
+        ctype = channel.get("type")
+        secret_keys = PUSH_SECRET_KEYS.get(ctype) if isinstance(ctype, str) else None
+        if secret_keys is None:
+            continue
+        where = f"alerts.push_alerts[{i}] (type {ctype!r})"
+        written = [k for k in secret_keys if k in channel]
+        if written:
+            raise ConfigError(
+                f"{where} has {written[0]} in alerts.yaml — it carries a "
+                f"secret, so it belongs in {CREDENTIALS_FILE}. Write it under a "
+                f"[label] there, and name the label with 'credentials' in this alert"
+            )
+        if "credentials" not in channel:
+            continue
+        label = channel.pop("credentials")
+        if not isinstance(label, str) or not label.strip():
+            raise ConfigError(
+                f"{where} has credentials {label!r} — expected the label of a "
+                f"credential in {CREDENTIALS_FILE}"
+            )
+        values = credentials.get(label.lower())
+        if values is None:
+            raise ConfigError(
+                f"{where} uses credentials '{label}', which is not a credential "
+                f"in {CREDENTIALS_FILE}"
+            )
+        unknown = [k for k in values if k not in secret_keys]
+        if unknown:
+            raise ConfigError(
+                f"{CREDENTIALS_FILE} [{label}] is used by {where} and has the "
+                f"setting {unknown[0]!r}, which this alert does not take — it takes "
+                f"{', '.join(secret_keys)}"
+            )
+        channel.update(values)
+        used.add(label.lower())
+    return used
 
 
 # --------------------------------------------------------------------------------------
@@ -2173,10 +2214,16 @@ def _validate_push_alert_channels(alerts_cfg: dict) -> None:
             f for f in _REQUIRED_CHANNEL_FIELDS[ctype] if not channel.get(f)
         ]
         if missing:
+            where_to_set = (
+                f"put {', '.join(m for m in missing if m in PUSH_SECRET_KEYS[ctype])} "
+                f"in {CREDENTIALS_FILE} and name that credential with "
+                f"'credentials'"
+                if any(m in PUSH_SECRET_KEYS[ctype] for m in missing) else
+                "set them in alerts.yaml"
+            )
             raise ConfigError(
                 f"alerts.push_alerts[{i}] (type {ctype!r}) is missing "
-                f"required field(s): {', '.join(missing)} — set them in "
-                f"alerts.yaml"
+                f"required field(s): {', '.join(missing)} — {where_to_set}"
             )
         _validate_push_alert_url(i, ctype, channel)
         if ctype == "ntfy":
@@ -2544,13 +2591,61 @@ def _validate_timezone(tz_name) -> None:
 
 
 # --------------------------------------------------------------------------------------
+# The last successfully loaded config for each path, with the signature of the
+# files and environment it was built from. Reading and validating the files
+# takes a fraction of a second at a thousand monitors, and the dashboard asks
+# for the config on every page load and every refresh.
+_CONFIG_CACHE: dict[tuple, tuple[tuple, dict]] = {}
+
+
+def _config_signature(path: str) -> tuple:
+    """What a loaded config depends on: a digest of each file it is read from
+    (None if the file does not exist) and the environment, which supplies
+    the SMTP login. The contents are compared, not the
+    modification times, which can stay the same across two quick rewrites."""
+    config_path = Path(path)
+    base_dir = config_path.parent
+    files = [config_path] + [
+        base_dir / name
+        for name in (
+            "alerts.yaml", "monitors.yaml", "tags.yaml", "maintenance.yaml",
+            CREDENTIALS_FILE,
+        )
+    ]
+    digests: list[bytes | None] = []
+    for file in files:
+        try:
+            digests.append(hashlib.sha256(file.read_bytes()).digest())
+        except OSError:
+            digests.append(None)
+    return (tuple(digests), tuple(sorted(os.environ.items())))
+
+
 def load_config(path: str = "config.yaml") -> dict:
     """Load and validate config from multiple files.
 
     Reads config.yaml (required) plus optional alerts.yaml, monitors.yaml,
     tags.yaml, and maintenance.yaml from the same directory.
     Assembles them into a single dict with the same shape the app expects.
+
+    A config that loaded without error is reused until one of its files or the
+    environment changes, so a change in any file is picked up on the next
+    call. Every caller gets its own copy, so changing the result never
+    changes what the next caller gets. A config with an error is never kept,
+    so the error is reported each time.
     """
+    key = (os.getcwd(), str(path))
+    signature = _config_signature(path)
+    cached = _CONFIG_CACHE.get(key)
+    if cached is not None and cached[0] == signature:
+        return copy.deepcopy(cached[1])
+    config = _read_config(path)
+    _CONFIG_CACHE[key] = (signature, copy.deepcopy(config))
+    return config
+
+
+def _read_config(path: str) -> dict:
+    """Read, merge, and validate the config files (see load_config)."""
     config_path = Path(path)
     if not config_path.exists():
         raise ConfigError(f"Config file not found: {path}")
@@ -2580,18 +2675,14 @@ def load_config(path: str = "config.yaml") -> dict:
     config["tags"] = _section_or_default(raw_tags, "tags", [])
     config["maintenance"] = _section_or_default(raw_maintenance, "maintenance", [])
 
-    # Env var substitution across all loaded config
-    config = _substitute_env_vars(config)
-
-    # credentials.ini is read after substitution and kept out of
-    # config["monitors"], so a password is never part of a monitor's own
-    # settings. It is read as written: no ${...} expansion.
+    # credentials.ini is kept out of config["monitors"], so a password is
+    # never part of a monitor's own settings.
     config["credentials"] = _load_credentials_file(base_dir / CREDENTIALS_FILE)
 
-    # ${ENV_VAR} substitution always yields a string, even for fields that
-    # must be numeric (check_interval_minutes, retention_days, etc.) — coerce and
-    # validate here so a bad value fails loudly at startup instead of
-    # crashing the monitoring loop with a silent TypeError at runtime.
+    # A number written in quotes is text, even for fields that must be numeric
+    # (check_interval_minutes, retention_days, etc.) — coerce and validate
+    # here so a bad value fails loudly at startup instead of crashing the
+    # monitoring loop with a silent TypeError at runtime.
     _validate_section_shapes(config)
     _validate_numeric_fields(config)
     _validate_boolean_fields(config)
@@ -2604,7 +2695,10 @@ def load_config(path: str = "config.yaml") -> dict:
     _validate_monitors_config(config["monitors"], config["global"]["timeout"])
     for monitor in config["monitors"]:
         _validate_monitor_credentials(monitor, config["credentials"])
-    _warn_unused_credentials(config)
+    used_by_alerts = _resolve_push_alert_credentials(
+        config["alerts"], config["credentials"]
+    )
+    _warn_unused_credentials(config, used_by_alerts)
 
     # Tags are not case sensitive: lowercase them all, then validate against
     # tags.yaml
@@ -2811,6 +2905,9 @@ def _warn_unknown_theme_settings(raw: dict) -> None:
 
 
 # --------------------------------------------------------------------------------------
+_THEME_MISSING_LOGGED: set[str] = set()
+
+
 def load_theme(path: str = "theme.yaml") -> dict:
     """Load theme.yaml, merge with defaults, return theme dict.
 
@@ -2820,8 +2917,13 @@ def load_theme(path: str = "theme.yaml") -> dict:
     """
     theme_path = Path(path)
     if not theme_path.exists():
-        logger.warning("Theme file not found: %s, using defaults", path)
+        # theme.yaml is optional and this runs on every page load, so the
+        # warning is written once until the file appears again.
+        if path not in _THEME_MISSING_LOGGED:
+            _THEME_MISSING_LOGGED.add(path)
+            logger.warning("Theme file not found: %s, using defaults", path)
         return copy.deepcopy(THEME_DEFAULTS)
+    _THEME_MISSING_LOGGED.discard(path)
 
     try:
         with open(theme_path) as f:

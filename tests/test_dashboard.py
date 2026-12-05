@@ -62,7 +62,7 @@ def _mock_agg_stats():
     return {
         "uptime_pct": {"24h": 99.9, "7d": 99.8, "30d": 99.5, "90d": 99.3},
         "avg_latency": {"24h": 45.0, "7d": 48.0, "30d": 52.0, "90d": 55.0},
-        "sites_maintenance": 0,
+        "monitors_maintenance": 0,
     }
 
 
@@ -174,7 +174,7 @@ def test_monitor_detail_config_error_renders_banner():
 
 def test_dashboard_config_error_renders_banner():
     """A ConfigError from load_config() (bad YAML, a monitor missing a
-    required field, an unset ${ENV_VAR}, etc.) should render the visible
+    required field, etc.) should render the visible
     error page, not a normal-looking dashboard with zero monitors and no
     indication anything is wrong."""
     from src.config import ConfigError
@@ -246,12 +246,12 @@ def test_dashboard_type_filter_hidden_with_no_monitors(mock_db):
 def test_api_status_no_monitors(mock_db):
     """With no monitors configured (the autouse fixture's empty default
     config), /api/status should still return 200 with empty monitors and
-    zeroed sites_total."""
+    zeroed monitors_total."""
     response = client.get("/api/status")
     assert response.status_code == 200
     data = response.json()
     assert data["monitors"] == []
-    assert data["agg_stats"]["sites_total"] == 0
+    assert data["agg_stats"]["monitors_total"] == 0
 
 
 def test_api_status_config_error_returns_503(mock_db):
@@ -321,7 +321,7 @@ def test_api_status_bars_are_statuses_and_labels_are_sent_once(mock_db):
     ]
     with patch("src.dashboard.load_config", return_value=_ONE_MONITOR), \
          uptime_pct_mock(return_value=99.9):
-        data = client.get("/api/status").json()
+        data = client.get("/api/status?bars=true").json()
     assert data["monitors"][0]["bars"] == ["mixed", "down"]
     assert len(data["bar_labels"]) == LIST_BARS
     assert all(" – " in label for label in data["bar_labels"])
@@ -337,13 +337,74 @@ def test_monitor_list_asks_for_list_bars_hours_on_one_shared_clock(mock_db):
     }
     with patch("src.dashboard.load_config", return_value=config), \
          uptime_pct_mock(return_value=99.9):
-        client.get("/api/status")
+        client.get("/api/status?bars=true")
     calls = mock_db["get_hourly_bars"].call_args_list
     assert len(calls) == 2
     assert all(c.kwargs["hours"] == LIST_BARS for c in calls)
     # one clock reading for every monitor, so all bars line up with the
     # same labels even when a request straddles the top of an hour
     assert calls[0].kwargs["now"] is calls[1].kwargs["now"]
+
+
+def test_api_status_leaves_out_bars_and_their_labels_unless_asked(mock_db):
+    with patch("src.dashboard.load_config", return_value=_ONE_MONITOR), \
+         uptime_pct_mock(return_value=99.9):
+        data = client.get("/api/status").json()
+        asked = client.get("/api/status?bars=true").json()
+    assert "bars" not in data["monitors"][0]
+    assert "bar_labels" not in data
+    assert data["agg_stats"]["monitors_total"] == 1
+    assert "bars" in asked["monitors"][0]
+    assert "bar_labels" in asked
+    # the same fields otherwise
+    without = {k: v for k, v in asked["monitors"][0].items() if k != "bars"}
+    assert data["monitors"][0] == without
+
+
+def test_api_status_bars_takes_only_a_true_or_false_value(mock_db):
+    with patch("src.dashboard.load_config", return_value=_ONE_MONITOR), \
+         uptime_pct_mock(return_value=99.9):
+        assert "bars" in client.get("/api/status?bars=true").json()["monitors"][0]
+        assert "bars" not in client.get("/api/status?bars=false").json()["monitors"][0]
+        assert client.get("/api/status?bars=maybe").status_code == 422
+
+
+def test_api_status_does_not_query_the_bars_unless_asked(mock_db):
+    with patch("src.dashboard.load_config", return_value=_ONE_MONITOR), \
+         uptime_pct_mock(return_value=99.9):
+        client.get("/api/status")
+    mock_db["get_hourly_bars"].assert_not_called()
+
+
+def test_a_single_monitor_status_does_not_query_the_bars(mock_db):
+    with patch("src.dashboard.load_config", return_value=_ONE_MONITOR), \
+         uptime_pct_mock(return_value=99.9):
+        data = client.get("/api/monitor/test/status").json()
+    assert "bars" not in data
+    mock_db["get_hourly_bars"].assert_not_called()
+
+
+def test_a_single_monitor_status_includes_the_bars_and_their_labels_when_asked(mock_db):
+    mock_db["get_hourly_bars"].return_value = [
+        {"status": "mixed", "hour": "h0", "hour_display": "h0", "hour_display_end": "h1"},
+        {"status": "down", "hour": "h1", "hour_display": "h1", "hour_display_end": "h2"},
+    ]
+    with patch("src.dashboard.load_config", return_value=_ONE_MONITOR), \
+         uptime_pct_mock(return_value=99.9):
+        data = client.get("/api/monitor/test/status?bars=true").json()
+        assert client.get("/api/monitor/test/status?bars=maybe").status_code == 422
+    assert data["bars"] == ["mixed", "down"]
+    assert len(data["bar_labels"]) == LIST_BARS
+    assert data["name"] == "test"
+
+
+def test_the_dashboard_and_kiosk_refresh_ask_for_the_bars(mock_db):
+    with patch("src.dashboard.load_config", return_value=_ONE_MONITOR), \
+         uptime_pct_mock(return_value=99.9):
+        page = client.get("/").text
+        kiosk = client.get("/kiosk").text
+    assert "fetch('/api/status?bars=true')" in page
+    assert "fetch('/api/status?bars=true')" in kiosk
 
 
 def test_dashboard_page_bars_have_no_title_and_desktop_list_is_trimmed(mock_db):
@@ -378,7 +439,7 @@ def test_kiosk_page_bars_are_trimmed_to_the_sidebar(mock_db):
 # "never checked" into "confirmed down" and paint an inactive monitor's
 # sidebar row red. See _is_confirmed_down()'s docstring in src/dashboard.py
 # for every place this is handled (health, the sidebar pin_down_monitors
-# sort, and the sites_down aggregate count).
+# sort, and the monitors_down aggregate count).
 
 def test_api_status_never_checked_monitor_reports_nodata_not_down(mock_db):
     """An active monitor with no check history yet must not be
@@ -410,8 +471,8 @@ def test_api_status_never_checked_monitor_excluded_from_up_and_down_counts(mock_
         mock_uptime.return_value = None
         response = client.get("/api/status")
     data = response.json()
-    assert data["agg_stats"]["sites_up"] == 0
-    assert data["agg_stats"]["sites_down"] == 0
+    assert data["agg_stats"]["monitors_up"] == 0
+    assert data["agg_stats"]["monitors_down"] == 0
 
 
 def test_api_status_never_checked_active_monitor_not_pinned_to_top(mock_db):
@@ -489,12 +550,118 @@ def test_api_all_checks_pagination_params_passed_through():
         "src.dashboard.db.get_all_checks_paginated", new_callable=AsyncMock
     ) as mock_checks:
         mock_checks.return_value = {
-            "checks": [], "total": 0, "page": 2, "per_page": 10, "total_pages": 1,
+            "checks": [], "total": 30, "page": 2, "per_page": 10, "total_pages": 3,
         }
         response = client.get("/api/checks?page=2&per_page=10")
 
     assert response.status_code == 200
     mock_checks.assert_called_once_with(2, 10, state_changes_only=True)
+
+
+def _config_with(*names):
+    """A configuration whose monitors have these names."""
+    return patch("src.dashboard.load_config", return_value={
+        "global": {},
+        "monitors": [
+            {"name": n, "type": "http", "url": "http://example.com"} for n in names
+        ],
+    })
+
+
+def test_a_monitor_that_does_not_exist_answers_404_on_every_per_monitor_endpoint(mock_db):
+    with _config_with("Website"):
+        for url in (
+            "/api/monitor/Webiste/status", "/api/monitor/Webiste/checks",
+            "/api/monitor/Webiste/response-times", "/api/monitor/Webiste/alerts",
+        ):
+            response = client.get(url)
+            assert response.status_code == 404, url
+            assert response.json() == {"detail": "Monitor not found"}, url
+
+
+def test_a_page_after_the_last_one_answers_404_on_every_paged_endpoint(mock_db):
+    ten = {"checks": [], "total": 100, "page": 1, "per_page": 10, "total_pages": 10}
+    ten_alerts = {"alerts": [], "total": 100, "page": 1, "per_page": 10, "total_pages": 10}
+    empty = {"checks": [], "total": 0, "page": 1, "per_page": 30, "total_pages": 1}
+    with _config_with("Website"), \
+         patch("src.dashboard.db.get_all_checks_paginated",
+               new=AsyncMock(return_value=ten)), \
+         patch("src.dashboard.db.get_checks_paginated",
+               new=AsyncMock(return_value=ten)), \
+         patch("src.dashboard.db.get_alerts_paginated",
+               new=AsyncMock(return_value=ten_alerts)):
+        for url in (
+            "/api/checks", "/api/monitor/Website/checks", "/api/alerts",
+            "/api/monitor/Website/alerts",
+        ):
+            assert client.get(url + "?page=10").status_code == 200, url
+            response = client.get(url + "?page=11")
+            assert response.status_code == 404, url
+            assert response.json() == {"detail": "Page not found"}, url
+            assert client.get(url + "?page=20").status_code == 404, url
+    # nothing to list is still page 1 of 1, an empty list and a 200
+    with patch("src.dashboard.db.get_all_checks_paginated",
+               new=AsyncMock(return_value=empty)):
+        response = client.get("/api/checks")
+        assert response.status_code == 200
+        assert response.json()["checks"] == []
+        assert client.get("/api/checks?page=2").status_code == 404
+
+
+def test_response_times_need_the_configuration_now():
+    with patch("src.dashboard.load_config", side_effect=ConfigError("boom")):
+        assert client.get("/api/monitor/Website/response-times").status_code == 503
+
+
+def test_a_page_number_beyond_the_limit_is_refused_not_a_server_error():
+    checks = {"checks": [], "total": 0, "page": 1, "per_page": 30, "total_pages": 1}
+    alerts = {"alerts": [], "total": 0, "page": 1, "per_page": 30, "total_pages": 1}
+    with _config_with("test-monitor"), patch("src.dashboard.db.get_all_checks_paginated",
+               new=AsyncMock(return_value=checks)), \
+         patch("src.dashboard.db.get_checks_paginated",
+               new=AsyncMock(return_value=checks)), \
+         patch("src.dashboard.db.get_alerts_paginated",
+               new=AsyncMock(return_value=alerts)):
+        for url in (
+            "/api/checks", "/api/monitor/test-monitor/checks", "/api/alerts",
+            "/api/monitor/test-monitor/alerts",
+        ):
+            assert client.get(url + "?page=1").status_code == 200
+            assert client.get(url + "?page=1000000").status_code == 404
+            assert client.get(url + "?page=1000001").status_code == 422
+            assert client.get(url + "?page=99999999999999999999").status_code == 422
+
+
+def test_api_checks_view_all_checks_parameter_overrides_the_setting():
+    empty = {"checks": [], "total": 0, "page": 1, "per_page": 30, "total_pages": 1}
+    with patch(
+        "src.dashboard.db.get_all_checks_paginated", new_callable=AsyncMock
+    ) as mock_checks:
+        mock_checks.return_value = empty
+        assert client.get("/api/checks?view_all_checks=true").status_code == 200
+        mock_checks.assert_called_with(1, 30, state_changes_only=False)
+
+        with patch("src.dashboard.load_config", return_value={
+            "global": {"view_all_checks": True}, "monitors": [],
+        }):
+            client.get("/api/checks")
+            mock_checks.assert_called_with(1, 30, state_changes_only=False)
+            client.get("/api/checks?view_all_checks=false")
+            mock_checks.assert_called_with(1, 30, state_changes_only=True)
+
+        assert client.get("/api/checks?view_all_checks=maybe").status_code == 422
+
+
+def test_api_monitor_checks_view_all_checks_parameter_overrides_the_setting():
+    empty = {"checks": [], "total": 0, "page": 1, "per_page": 30, "total_pages": 1}
+    with _config_with("test-monitor"), patch(
+        "src.dashboard.db.get_checks_paginated", new_callable=AsyncMock
+    ) as mock_checks:
+        mock_checks.return_value = empty
+        client.get("/api/monitor/test-monitor/checks?view_all_checks=true")
+        mock_checks.assert_called_with("test-monitor", 1, 30, state_changes_only=False)
+        client.get("/api/monitor/test-monitor/checks")
+        mock_checks.assert_called_with("test-monitor", 1, 30, state_changes_only=True)
 
 
 # --- /api/monitor/{name}/checks -------------------------------------------------------
@@ -524,7 +691,7 @@ def test_api_monitor_checks():
         ],
         "total": 1, "page": 1, "per_page": 30, "total_pages": 1,
     }
-    with patch(
+    with _config_with("test-monitor"), patch(
         "src.dashboard.db.get_checks_paginated", new_callable=AsyncMock
     ) as mock_checks:
         mock_checks.return_value = fake_result
@@ -544,7 +711,7 @@ def test_api_monitor_checks():
 
 def test_api_monitor_response_times():
     fake_data = [{"time": "2026-08-11T00:00:00+00:00", "response_ms": 42.0}]
-    with patch(
+    with _config_with("test-monitor"), patch(
         "src.dashboard.db.get_response_time_series", new_callable=AsyncMock
     ) as mock_series:
         mock_series.return_value = fake_data
@@ -556,7 +723,7 @@ def test_api_monitor_response_times():
 
 
 def test_api_monitor_response_times_custom_hours():
-    with patch(
+    with _config_with("test-monitor"), patch(
         "src.dashboard.db.get_response_time_series", new_callable=AsyncMock
     ) as mock_series:
         mock_series.return_value = []
@@ -626,6 +793,77 @@ def test_monitor_detail_javascript_scheme_not_rendered_as_link(mock_db):
 
     assert response.status_code == 200
     assert 'href="javascript:alert(1)"' not in response.text
+
+
+def test_a_monitor_name_with_a_slash_can_be_opened_on_every_route(mock_db):
+    config = {
+        "global": {"latency_graph_days": 7},
+        "monitors": [{
+            "name": "example.com/health", "type": "http", "url": "http://example.com",
+        }],
+    }
+    with patch("src.dashboard.load_config", return_value=config), \
+         patch("src.dashboard.db.get_monitor_stats", new_callable=AsyncMock) as stats, \
+         patch("src.dashboard.get_aggregate_stats", new_callable=AsyncMock) as agg, \
+         patch("src.dashboard.db.get_checks_paginated", new_callable=AsyncMock) as checks, \
+         patch("src.dashboard.db.get_response_time_series", new_callable=AsyncMock) as series, \
+         uptime_pct_mock(return_value=99.9):
+        stats.return_value = {
+            "total_checks": 1, "total_up": 1, "total_down": 0,
+            "total_timeout": 0, "outages": 0,
+        }
+        agg.return_value = _mock_agg_stats()
+        checks.return_value = {
+            "checks": [], "total": 0, "page": 1, "per_page": 30, "total_pages": 1,
+        }
+        series.return_value = []
+        for url in (
+            "/monitor/example.com%2Fhealth", "/monitor/example.com/health",
+            "/api/monitor/example.com%2Fhealth/status",
+            "/api/monitor/example.com/health/status",
+            "/api/monitor/example.com%2Fhealth/checks",
+            "/api/monitor/example.com%2Fhealth/response-times",
+        ):
+            assert client.get(url).status_code == 200, url
+        assert client.get(
+            "/api/monitor/example.com%2Fhealth/status").json()["name"] == "example.com/health"
+
+
+_HOSTILE_NAME = """<script>alert(1)</script>"><img src=x onerror=alert(2)>'"""
+_HOSTILE_TAG = "<b>x</b>"
+
+
+def test_markup_in_a_monitor_name_or_tag_is_escaped_on_every_page(mock_db):
+    """A monitor name or tag is text. Wherever the pages show one, markup in
+    it must come out as text and never as an element or an attribute."""
+    config = {
+        "global": {"latency_graph_days": 7},
+        "tags": [_HOSTILE_TAG],
+        "monitors": [{
+            "name": _HOSTILE_NAME, "type": "http", "url": "http://example.com",
+            "tags": [_HOSTILE_TAG],
+        }],
+    }
+    with patch("src.dashboard.load_config", return_value=config), \
+         patch("src.dashboard.db.get_monitor_stats", new_callable=AsyncMock) as stats, \
+         patch("src.dashboard.get_aggregate_stats", new_callable=AsyncMock) as agg, \
+         uptime_pct_mock(return_value=99.9):
+        stats.return_value = {
+            "total_checks": 1, "total_up": 1, "total_down": 0,
+            "total_timeout": 0, "outages": 0,
+        }
+        agg.return_value = _mock_agg_stats()
+        pages = {
+            "/": client.get("/"),
+            "/kiosk": client.get("/kiosk"),
+            "/monitor/" + __import__("urllib.parse").parse.quote(_HOSTILE_NAME, safe=""):
+                client.get("/monitor/" + __import__("urllib.parse").parse.quote(_HOSTILE_NAME, safe="")),
+        }
+    for url, response in pages.items():
+        assert response.status_code == 200, url
+        assert "<script>alert(1)" not in response.text, url
+        assert "<img src=x" not in response.text, url
+        assert "<b>x</b>" not in response.text, url
 
 
 # --- _compute_monitor_target / _compute_display_status (direct) -----------------------
@@ -844,3 +1082,282 @@ def test_inline_global_config_fallbacks_match_defaults():
         "inline fallbacks in dashboard.py disagree with config.py DEFAULTS:\n  "
         + "\n  ".join(mismatches)
     )
+
+
+def test_large_responses_are_gzipped_for_a_client_that_accepts_gzip(mock_db):
+    """/api/status with many monitors is large repeated JSON, so it is sent
+    compressed when the client sends Accept-Encoding: gzip."""
+    cfg = {
+        "global": {},
+        "monitors": [
+            {"name": f"site-{i}", "type": "http", "url": "http://example.com"}
+            for i in range(60)
+        ],
+    }
+    with patch("src.dashboard.load_config", return_value=cfg), \
+         uptime_pct_mock() as mock_uptime:
+        mock_uptime.return_value = 99.9
+        plain = client.get("/api/status", headers={"Accept-Encoding": "identity"})
+        packed = client.get("/api/status", headers={"Accept-Encoding": "gzip"})
+
+    assert plain.status_code == 200
+    assert "content-encoding" not in plain.headers
+    assert len(plain.content) > 1000
+    assert packed.headers["content-encoding"] == "gzip"
+    # The client decodes the body, so the bytes that crossed the wire are counted.
+    assert packed.num_bytes_downloaded < len(plain.content)
+    assert packed.json() == plain.json()
+
+
+def test_small_responses_are_compressed_too():
+    response = client.get("/health", headers={"Accept-Encoding": "gzip"})
+
+    assert response.status_code == 200
+    assert response.headers["content-encoding"] == "gzip"
+    assert response.json()
+
+
+def test_a_client_that_does_not_accept_gzip_gets_a_plain_response():
+    response = client.get("/health", headers={"Accept-Encoding": "identity"})
+
+    assert response.status_code == 200
+    assert "content-encoding" not in response.headers
+
+
+# --- /api/alerts ----------------------------------------------------------------------
+
+
+def _alert_page(alerts, total=None, page=1, per_page=30):
+    total = len(alerts) if total is None else total
+    return {
+        "alerts": alerts, "total": total, "page": page,
+        "per_page": per_page, "total_pages": max(1, -(-total // per_page)),
+    }
+
+
+def test_api_alerts_returns_the_alert_log_with_display_times():
+    alerts = [{
+        "time": "2026-11-27T01:28:09.862393+00:00", "monitor": "Website",
+        "kind": "down", "channel": "discord", "accepted": True,
+    }]
+    with patch("src.dashboard.db.get_alerts_paginated",
+               new=AsyncMock(return_value=_alert_page(alerts))) as mock_get:
+        response = client.get("/api/alerts")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["total"] == 1
+    assert data["alerts"][0]["monitor"] == "Website"
+    assert data["alerts"][0]["kind"] == "down"
+    assert data["alerts"][0]["channel"] == "discord"
+    assert data["alerts"][0]["accepted"] is True
+    assert data["alerts"][0]["time"] != "2026-11-27T01:28:09.862393+00:00"
+    mock_get.assert_awaited_once_with(1, DEFAULTS["global"]["checks_per_page"], None)
+
+
+def test_api_alerts_passes_the_page_size_through():
+    with patch("src.dashboard.db.get_alerts_paginated",
+               new=AsyncMock(return_value=_alert_page([], total=20, per_page=5))) as mock_get:
+        response = client.get("/api/alerts?page=2&per_page=5")
+
+    assert response.status_code == 200
+    mock_get.assert_awaited_once_with(2, 5, None)
+
+
+def test_api_monitor_alerts_lists_the_alerts_of_the_monitor_in_the_path():
+    with _config_with("Website", "example.com/health"), \
+         patch("src.dashboard.db.get_alerts_paginated",
+               new=AsyncMock(return_value=_alert_page([], total=20, per_page=5))
+               ) as mock_get:
+        response = client.get("/api/monitor/Website/alerts?page=2&per_page=5")
+        assert response.status_code == 200
+        mock_get.assert_awaited_once_with(2, 5, "Website")
+
+        # a name with a slash is read whole, and one with a control character
+        # cannot name a monitor
+        mock_get.reset_mock()
+        assert client.get("/api/monitor/example.com%2Fhealth/alerts").status_code == 200
+        mock_get.assert_awaited_once_with(
+            1, DEFAULTS["global"]["checks_per_page"], "example.com/health"
+        )
+        assert client.get("/api/monitor/a%00b/alerts").status_code == 422
+
+
+def test_the_alerts_of_one_monitor_leave_out_the_monitor_name():
+    entry = {
+        "time": "2026-11-27T01:28:09.862393+00:00", "monitor": "Website",
+        "kind": "down", "channel": "discord", "accepted": True,
+    }
+    with _config_with("Website"), patch("src.dashboard.db.get_alerts_paginated",
+               new=AsyncMock(side_effect=lambda *a: _alert_page([dict(entry)]))):
+        one = client.get("/api/monitor/Website/alerts").json()["alerts"][0]
+        every = client.get("/api/alerts").json()["alerts"][0]
+    assert "monitor" not in one
+    assert one["kind"] == "down" and one["channel"] == "discord"
+    assert every["monitor"] == "Website"
+
+
+def test_api_alerts_has_no_monitor_parameter_any_more():
+    with patch("src.dashboard.db.get_alerts_paginated",
+               new=AsyncMock(return_value=_alert_page([]))) as mock_get:
+        client.get("/api/alerts?monitor=Website")
+    mock_get.assert_awaited_once_with(1, DEFAULTS["global"]["checks_per_page"], None)
+
+
+def test_api_alerts_limits_the_page_size():
+    response = client.get("/api/alerts?per_page=100000000")
+
+    assert response.status_code == 422
+
+
+def test_api_alerts_config_error_returns_503():
+    with patch("src.dashboard.load_config", side_effect=ConfigError("bad")):
+        response = client.get("/api/alerts")
+
+    assert response.status_code == 503
+
+
+# --- /api/status filters, /api/monitor/{name}/status, /api/monitors, /api/info --------
+
+
+_THREE_MONITORS = {
+    "global": {"check_interval_minutes": 5},
+    "monitors": [
+        {"name": "Site", "type": "http", "url": "http://example.com",
+         "tags": ["web"], "credentials": "wiki-login"},
+        {"name": "Router", "type": "ping", "host": "192.168.1.1",
+         "tags": ["lab"], "check_interval_minutes": 1},
+        {"name": "Database", "type": "tcp", "host": "db.example.com", "port": 3306,
+         "active": False},
+    ],
+}
+
+
+def test_api_status_filters_by_type_and_tag_and_health(mock_db):
+    with patch("src.dashboard.load_config", return_value=_THREE_MONITORS), \
+         uptime_pct_mock() as mock_uptime:
+        mock_uptime.return_value = 99.9
+        everyone = client.get("/api/status").json()["monitors"]
+        pings = client.get("/api/status?type=ping").json()["monitors"]
+        web = client.get("/api/status?tag=WEB").json()["monitors"]
+        down = client.get("/api/status?health=down").json()["monitors"]
+        up = client.get("/api/status?health=up").json()["monitors"]
+
+    assert len(everyone) == 3
+    assert [m["name"] for m in pings] == ["Router"]
+    assert [m["name"] for m in web] == ["Site"]
+    assert down == []
+    assert len(up) == 3
+
+
+def test_api_status_filter_values_are_checked():
+    assert client.get("/api/status?health=sideways").status_code == 422
+    assert client.get("/api/status?type=carrier-pigeon").status_code == 422
+
+
+def test_api_status_filters_do_not_change_the_totals(mock_db):
+    with patch("src.dashboard.load_config", return_value=_THREE_MONITORS), \
+         uptime_pct_mock() as mock_uptime:
+        mock_uptime.return_value = 99.9
+        all_data = client.get("/api/status").json()
+        some_data = client.get("/api/status?type=ping").json()
+
+    assert some_data["agg_stats"] == all_data["agg_stats"]
+
+
+def test_api_monitor_status_returns_one_monitor_without_bars(mock_db):
+    with patch("src.dashboard.load_config", return_value=_THREE_MONITORS), \
+         uptime_pct_mock() as mock_uptime:
+        mock_uptime.return_value = 99.9
+        response = client.get("/api/monitor/Router/status")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["name"] == "Router"
+    assert data["type"] == "ping"
+    assert data["health"] == "up"
+    assert data["tags"] == ["lab"]
+    assert "bars" not in data
+
+
+def test_api_monitor_status_unknown_monitor_is_404(mock_db):
+    with patch("src.dashboard.load_config", return_value=_THREE_MONITORS):
+        response = client.get("/api/monitor/Nope/status")
+
+    assert response.status_code == 404
+
+
+def test_api_monitor_status_config_error_returns_503():
+    with patch("src.dashboard.load_config", side_effect=ConfigError("bad")):
+        assert client.get("/api/monitor/Router/status").status_code == 503
+
+
+def test_api_monitors_lists_what_is_checked_without_credentials():
+    with patch("src.dashboard.load_config", return_value=_THREE_MONITORS):
+        response = client.get("/api/monitors")
+
+    assert response.status_code == 200
+    assert response.json() == {"monitors": [
+        {"name": "Site", "type": "http", "active": True,
+         "target": "http://example.com", "check_interval_minutes": 5,
+         "tags": ["web"]},
+        {"name": "Router", "type": "ping", "active": True,
+         "target": "192.168.1.1", "check_interval_minutes": 1,
+         "tags": ["lab"]},
+        {"name": "Database", "type": "tcp", "active": False,
+         "target": "db.example.com:3306", "check_interval_minutes": 5,
+         "tags": []},
+    ]}
+    assert "wiki-login" not in response.text
+
+
+def test_api_maintenance_lists_the_windows():
+    config = {"global": {}, "maintenance": [{
+        "name": "Sunday", "start_day": "Sunday", "start_time": "02:00",
+        "end_day": "Sunday", "end_time": "04:00", "monitors": "all",
+    }]}
+    with patch("src.dashboard.load_config", return_value=config):
+        response = client.get("/api/maintenance")
+
+    assert response.status_code == 200
+    windows = response.json()["windows"]
+    assert windows[0]["name"] == "Sunday"
+    assert windows[0]["monitors"] == "all"
+    assert windows[0]["resume"] == "verify"
+    assert isinstance(windows[0]["active"], bool)
+
+
+def test_api_info_reports_version_database_and_config(monkeypatch):
+    from src.config import VERSION
+
+    monkeypatch.setenv("DB_BACKEND", "postgres")
+    with patch("src.dashboard.db.get_server_version",
+               new=AsyncMock(return_value="17.2")):
+        data = client.get("/api/info").json()
+
+    assert data == {
+        "version": VERSION, "database": "postgresql", "database_version": "17.2",
+        "config": {"ok": True, "error": None},
+    }
+
+
+def test_api_info_reports_a_broken_config_without_an_error_status():
+    with patch("src.dashboard.db.get_server_version",
+               new=AsyncMock(side_effect=RuntimeError("no pool"))), \
+         patch("src.dashboard.load_config", side_effect=ConfigError("bad value")):
+        response = client.get("/api/info")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["config"] == {"ok": False, "error": "bad value"}
+    assert data["database_version"] is None
+
+
+def test_api_info_writes_a_postgresql_version_number_as_major_and_minor(monkeypatch):
+    monkeypatch.setenv("DB_BACKEND", "postgresql")
+    with patch("src.dashboard.db.get_server_version",
+               new=AsyncMock(return_value="180007")):
+        data = client.get("/api/info").json()
+
+    assert data["database"] == "postgresql"
+    assert data["database_version"] == "18.7"

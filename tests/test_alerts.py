@@ -546,6 +546,7 @@ async def test_send_push_alert_callmebot_signal_error_page_returns_false():
     ("whatsapp", "<p><b>Message queued.</b> You will receive it in a few seconds."),
     ("signal", "Apikey Correct.<br> <p><b><br>Message sent to 25a7d32b!</b>"),
     ("facebook", "<b><br>Message sent!</b>"),
+    ("signal", "Apikey Correct.<br> <p>\u25b6\ufe0f \U0001f44d"),
 ])
 async def test_send_push_alert_callmebot_each_methods_success_reply_is_sent(
     channel, reply,
@@ -1421,3 +1422,142 @@ async def test_dispatch_push_alert_channel_isolates_unexpected_failure(
         monitor_tags=set(),
     )
     assert result is False
+
+
+@pytest.mark.parametrize("status_code, text, expected", [
+    (200, "Apikey Correct.<br> <p>\u25b6\ufe0f \U0001f44d", True),
+    (200, "Apikey Correct.<br> <p><b><br>Message sent to 25a7d32b!</b>", True),
+    (200, "<p><b>Message queued.</b> You will receive it in a few seconds.", True),
+    (200, "<b><br>Message sent!</b>", True),
+    (200, "Apikey Correct.<br><p>There was an ERROR!!!", False),
+    (200, "<p>There was an ERROR!!!<p><u>Error Num:</u>2", False),
+    (200, "APIKey is invalid.", False),
+    (203, "APIKey is invalid.", False),
+    (203, "Apikey Correct.", False),
+    (200, "", False),
+])
+def test_callmebot_accepted_judges_the_reply_text(status_code, text, expected):
+    """A reply counts as accepted when it says so, whatever its status code is."""
+    from src.alerts import callmebot_accepted
+
+    assert callmebot_accepted(status_code, text) is expected
+
+
+@pytest.mark.asyncio
+async def test_sent_push_alert_log_names_the_monitor_status(caplog):
+    """The log line says the word after the comma is the monitor's status, so
+    a down monitor does not read like a failed send."""
+    import logging
+
+    with patch("src.alerts.httpx.AsyncClient.post") as mock_post:
+        mock_post.return_value.status_code = 200
+        with caplog.at_level(logging.INFO, logger="src.alerts"):
+            result = await send_push_alert(
+                channel={"type": "generic", "url": "https://example.com/hook"},
+                monitor_name="test-monitor", status="503", error="x",
+                response_ms=10.0, config={"global": {"language": "en"}},
+            )
+
+    assert result is True
+    assert "Push alert sent for 'test-monitor' (generic), monitor status: 503" in (
+        caplog.text
+    )
+
+
+# --- the alert log ------------------------------------------------------------------
+
+
+async def _dispatch_and_collect_log(new_status, repeat_after=None, push_result=True,
+                                    config=None, expected_status=None):
+    state = MonitorState(name="test", type="http")
+    if repeat_after is not None:
+        state.last_alert_sent = (
+            datetime.now(timezone.utc) - timedelta(seconds=repeat_after + 1)
+        ).isoformat()
+    config = config or _push_config()
+    if expected_status is not None:
+        config["monitors"] = [
+            {"name": "test", "type": "http", "expected_status": expected_status}
+        ]
+    with patch("src.alerts.send_push_alert", new=AsyncMock(return_value=push_result)), \
+         patch("src.alerts.db.save_state", new=AsyncMock()), \
+         patch("src.alerts.db.insert_alert_log", new=AsyncMock()) as mock_log:
+        await dispatch_alerts(
+            config=config, state=state, new_status=new_status, error="x",
+            response_ms=1.0, repeat_after=repeat_after,
+        )
+    return mock_log
+
+
+@pytest.mark.asyncio
+async def test_a_down_alert_is_recorded_with_its_channel_and_result():
+    mock_log = await _dispatch_and_collect_log("503")
+
+    mock_log.assert_awaited_once_with("test", "down", [("generic", True)])
+
+
+@pytest.mark.asyncio
+async def test_a_recovery_alert_is_recorded_as_a_recovery():
+    mock_log = await _dispatch_and_collect_log("200")
+
+    mock_log.assert_awaited_once_with("test", "recovery", [("generic", True)])
+
+
+@pytest.mark.asyncio
+async def test_a_repeat_down_alert_is_recorded_as_a_reminder():
+    mock_log = await _dispatch_and_collect_log("503", repeat_after=300)
+
+    mock_log.assert_awaited_once_with("test", "reminder", [("generic", True)])
+
+
+@pytest.mark.asyncio
+async def test_a_refused_alert_is_recorded_as_not_accepted():
+    mock_log = await _dispatch_and_collect_log("503", push_result=False)
+
+    mock_log.assert_awaited_once_with("test", "down", [("generic", False)])
+
+
+@pytest.mark.asyncio
+async def test_a_channel_that_was_not_tried_is_not_recorded():
+    config = _push_config()
+    config["alerts"]["push_alerts"][0]["enabled"] = False
+
+    mock_log = await _dispatch_and_collect_log("503", config=config)
+
+    mock_log.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_each_channel_tried_gets_its_own_entry_in_order():
+    config = _push_config()
+    config["alerts"]["push_alerts"] = [
+        {"type": "ntfy", "url": "http://example.com/a", "monitors": "all"},
+        {"type": "discord", "url": "http://example.com/b", "monitors": "all"},
+    ]
+
+    mock_log = await _dispatch_and_collect_log("503", config=config)
+
+    mock_log.assert_awaited_once_with(
+        "test", "down", [("ntfy", True), ("discord", True)]
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_failure_to_record_the_alert_does_not_stop_the_alert(caplog):
+    import logging
+
+    state = MonitorState(name="test", type="http")
+    with patch("src.alerts.send_push_alert", new=AsyncMock(return_value=True)), \
+         patch("src.alerts.db.save_state", new=AsyncMock()) as mock_save, \
+         patch(
+             "src.alerts.db.insert_alert_log",
+             new=AsyncMock(side_effect=RuntimeError("database is down")),
+         ), caplog.at_level(logging.WARNING, logger="src.alerts"):
+        await dispatch_alerts(
+            config=_push_config(), state=state, new_status="503", error="x",
+            response_ms=1.0,
+        )
+
+    assert "Could not record the alert for 'test'" in caplog.text
+    # The cooldown is still saved: the alert itself went out.
+    mock_save.assert_awaited_once()

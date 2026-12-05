@@ -377,7 +377,7 @@ async def test_prune_old_checks_deletes_when_positive(monkeypatch):
 
     await db.prune_old_checks("m1", 30)
 
-    assert len(conn.executed) == 2
+    assert len(conn.executed) == 3
     sql, args = conn.executed[0]
     assert "DELETE FROM checks" in sql
     assert args[0] == "m1"
@@ -386,6 +386,10 @@ async def test_prune_old_checks_deletes_when_positive(monkeypatch):
     assert "DELETE FROM check_hourly" in sql
     assert args[0] == "m1"
     assert args[1].minute == 0 and args[1].second == 0
+    # and so are the monitor's old alerts
+    sql, args = conn.executed[2]
+    assert "DELETE FROM alert_log" in sql
+    assert args[0] == "m1"
 
 
 # --- get_all_monitor_names / delete_monitor -------------------------------------------
@@ -958,3 +962,64 @@ async def test_init_schema_runs_all_statements_and_migration(monkeypatch):
     assert "CREATE TABLE IF NOT EXISTS checks" in all_sql
     assert "CREATE INDEX IF NOT EXISTS idx_monitor_time" in all_sql
     assert "ADD COLUMN IF NOT EXISTS state_changed" in all_sql
+
+
+# --- the alert log --------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_insert_alert_log_writes_one_row_per_channel(monkeypatch):
+    conn = FakeConn()
+    monkeypatch.setattr(db, "_pool", FakePool(conn))
+
+    await db.insert_alert_log("m1", "down", [("email", True), ("discord", False)])
+
+    assert len(conn.executed) == 2
+    for (sql, args), (channel, accepted) in zip(
+        conn.executed, [("email", True), ("discord", False)]
+    ):
+        assert "INSERT INTO alert_log" in sql
+        assert args[1:] == ("m1", "down", channel, accepted)
+    assert conn.executed[0][1][0] == conn.executed[1][1][0]
+
+
+@pytest.mark.asyncio
+async def test_alert_log_functions_need_a_pool(monkeypatch):
+    monkeypatch.setattr(db, "_pool", None)
+    with pytest.raises(RuntimeError):
+        await db.insert_alert_log("m1", "down", [("email", True)])
+    with pytest.raises(RuntimeError):
+        await db.get_alerts_paginated()
+
+
+@pytest.mark.asyncio
+async def test_get_alerts_paginated_for_all_monitors(monkeypatch):
+    rows = [{
+        "sent_at": datetime(2026, 11, 27, 1, 28, tzinfo=timezone.utc),
+        "monitor_name": "m1", "kind": "down", "channel": "discord",
+        "accepted": True,
+    }]
+    conn = FakeConn(fetchval_results=[41], fetch_results=[rows])
+    monkeypatch.setattr(db, "_pool", FakePool(conn))
+
+    result = await db.get_alerts_paginated(page=2, per_page=20)
+
+    assert "WHERE" not in conn.executed[0][0]
+    assert conn.executed[1][1] == (20, 20)
+    assert result["total"] == 41 and result["total_pages"] == 3
+    assert result["alerts"] == [{
+        "time": "2026-11-27T01:28:00+00:00", "monitor": "m1", "kind": "down",
+        "channel": "discord", "accepted": True,
+    }]
+
+
+@pytest.mark.asyncio
+async def test_get_alerts_paginated_for_one_monitor(monkeypatch):
+    conn = FakeConn(fetchval_results=[0], fetch_results=[[]])
+    monkeypatch.setattr(db, "_pool", FakePool(conn))
+
+    result = await db.get_alerts_paginated(monitor_name="m1")
+
+    assert conn.executed[0][1] == ("m1",)
+    assert conn.executed[1][1][0] == "m1"
+    assert result["alerts"] == [] and result["total_pages"] == 1

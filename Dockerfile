@@ -35,11 +35,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     iputils-ping \
     && rm -rf /var/lib/apt/lists/*
 
-# Dedicated non-root user/group the app runs as. iputils-ping on Debian
-# uses a file capability (cap_net_raw) rather than setuid, so ICMP checks
-# keep working for a non-root process as long as the container retains the
-# default CAP_NET_RAW capability (Docker grants this by default; don't
-# add cap_drop: [ALL] / cap_drop: [NET_RAW] for this service in compose).
+# Dedicated non-root user/group the app runs as. A non-root process runs
+# ping through an unprivileged ICMP socket, which the kernel allows for the
+# groups in net.ipv4.ping_group_range. Docker sets that range to every group
+# inside a container, so ICMP checks work without NET_RAW. Don't override that
+# sysctl for this service in compose, or ICMP checks fail.
 RUN groupadd --system --gid 1000 uptimeherald \
     && useradd --system --uid 1000 --gid uptimeherald --home-dir /app \
        --no-create-home --shell /usr/sbin/nologin uptimeherald

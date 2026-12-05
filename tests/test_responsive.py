@@ -80,7 +80,7 @@ def rendered_pages():
     agg = {
         "uptime_pct": {"24h": 99.9, "7d": 99.8, "30d": 99.5, "90d": 99.3},
         "avg_latency": {"24h": 45.0, "7d": 48.0, "30d": 52.0, "90d": 55.0},
-        "sites_maintenance": 0,
+        "monitors_maintenance": 0,
     }
     # 360 bars (15 days), not some small round number -- matches the
     # real db.get_hourly_bars(hours=360) call every route actually
@@ -493,7 +493,7 @@ def test_desktop_real_back_button_returns_to_combined_view(responsive_page):
     # fragment (monitor.html) -- a reliable, distinguishing signal
     # that the restore actually happened rather than just leaving
     # stale detail-view content on screen.
-    responsive_page.wait_for_selector('#detail-panel [data-stat="sites_up"]')
+    responsive_page.wait_for_selector('#detail-panel [data-stat="monitors_up"]')
     assert not responsive_page.is_visible("#detail-panel .detail-view")
     assert not responsive_page.locator(".sidebar .monitor-row.selected").count()
 
@@ -513,7 +513,7 @@ def test_desktop_switching_monitors_then_back_goes_straight_to_combined_view(res
 
     responsive_page.go_back()
 
-    responsive_page.wait_for_selector('#detail-panel [data-stat="sites_up"]')
+    responsive_page.wait_for_selector('#detail-panel [data-stat="monitors_up"]')
     assert not responsive_page.is_visible("#detail-panel .detail-view")
 
 
@@ -530,7 +530,7 @@ def test_desktop_back_then_forward_returns_to_the_same_monitor(responsive_page):
     )
 
     responsive_page.go_back()
-    responsive_page.wait_for_selector('#detail-panel [data-stat="sites_up"]')
+    responsive_page.wait_for_selector('#detail-panel [data-stat="monitors_up"]')
 
     responsive_page.go_forward()
     responsive_page.wait_for_selector("#detail-panel .detail-view")
@@ -613,7 +613,7 @@ def client_get_kiosk_html() -> str:
     agg = {
         "uptime_pct": {"24h": 99.9, "7d": 99.8, "30d": 99.5, "90d": 99.3},
         "avg_latency": {"24h": 45.0, "7d": 48.0, "30d": 52.0, "90d": 55.0},
-        "sites_maintenance": 0,
+        "monitors_maintenance": 0,
     }
     bars = [
         {"status": "up", "hour_display": f"h{h}", "hour_display_end": f"h{h + 1}"}
@@ -669,7 +669,7 @@ def _render_inactive_monitor_dashboard(status: str | None = None) -> str:
     agg = {
         "uptime_pct": {"24h": 0.0, "7d": 0.0, "30d": 0.0, "90d": 0.0},
         "avg_latency": {"24h": 0.0, "7d": 0.0, "30d": 0.0, "90d": 0.0},
-        "sites_maintenance": 0,
+        "monitors_maintenance": 0,
     }
     with patch("src.dashboard.load_config", return_value=config), \
          patch("src.dashboard.load_theme",

@@ -118,27 +118,24 @@ def test_split_config_missing_optional_files_use_defaults(tmp_path):
     assert config["alerts"]["push_alerts"] == []
 
 
-def test_split_config_env_var_in_alerts_yaml(tmp_path, monkeypatch):
-    """Env var substitution should work in alerts.yaml."""
-    monkeypatch.setenv("TEST_SMTP_HOST", "smtp.from-env.example.com")
-    import yaml
-    config_path = tmp_path / "config.yaml"
-    with open(config_path, "w") as f:
-        yaml.dump({"global": {}}, f)
-    alerts_path = tmp_path / "alerts.yaml"
-    with open(alerts_path, "w") as f:
-        f.write(
-            "alerts:\n"
-            "  email:\n"
-            "    smtp_host: ${TEST_SMTP_HOST}\n"
-            "    smtp_port: 587\n"
-            "    from: alerts@example.com\n"
-            "    recipients:\n"
-            "      - to: [me@example.com]\n"
-            "        monitors: all\n"
-        )
-    config = load_config(str(config_path))
-    assert config["alerts"]["email"]["smtp_host"] == "smtp.from-env.example.com"
+def test_a_dollar_brace_value_is_read_as_written(tmp_path, monkeypatch):
+    """A value is not searched for ${NAME}, whether or not the variable is set."""
+    monkeypatch.setenv("TEST_SECRET", "from-the-environment")
+    monkeypatch.delenv("TEST_UNSET", raising=False)
+    (tmp_path / "config.yaml").write_text("global: {}\n")
+    (tmp_path / "alerts.yaml").write_text(
+        "alerts:\n"
+        "  email:\n"
+        "    smtp_host: smtp.example.com\n"
+        "    smtp_port: 587\n"
+        "    from: alerts@example.com\n"
+        "    subject_prefix: '${TEST_SECRET} ${TEST_UNSET}'\n"
+        "    recipients:\n"
+        "      - to: [me@example.com]\n"
+        "        monitors: all\n"
+    )
+    config = load_config(str(tmp_path / "config.yaml"))
+    assert config["alerts"]["email"]["subject_prefix"] == "${TEST_SECRET} ${TEST_UNSET}"
 
 
 # --- Tag validation tests -------------------------------------------------------------
@@ -584,29 +581,6 @@ def test_loads_valid_config(sample_config, tmp_path):
     assert config["global"]["check_interval_minutes"] == 1
 
 
-def test_env_var_substitution(tmp_path, monkeypatch):
-    monkeypatch.setenv("TEST_SECRET", "smtp.hunter2.example.com")
-    config_path = tmp_path / "config.yaml"
-    with open(config_path, "w") as f:
-        f.write("global: {}\n")
-    alerts_path = tmp_path / "alerts.yaml"
-    with open(alerts_path, "w") as f:
-        f.write("alerts:\n  email:\n    recipients: []\n    smtp_host: ${TEST_SECRET}\n")
-    config = load_config(str(config_path))
-    assert config["alerts"]["email"]["smtp_host"] == "smtp.hunter2.example.com"
-
-
-def test_missing_env_var_raises(tmp_path):
-    config_path = tmp_path / "config.yaml"
-    with open(config_path, "w") as f:
-        f.write("global: {}\n")
-    alerts_path = tmp_path / "alerts.yaml"
-    with open(alerts_path, "w") as f:
-        f.write("alerts:\n  email:\n    recipients: []\n    smtp_host: ${MISSING_VAR}\n")
-    with pytest.raises(ConfigError, match="MISSING_VAR"):
-        load_config(str(config_path))
-
-
 def test_missing_file_raises():
     with pytest.raises(ConfigError, match="not found"):
         load_config("/nonexistent/config.yaml")
@@ -663,6 +637,22 @@ def test_load_theme_missing_file_returns_defaults():
     assert theme["borders"]["table"] == "#161616"
 
 
+def test_missing_theme_file_is_logged_once_until_it_appears_again(tmp_path, caplog):
+    """theme.yaml is optional and load_theme runs on every page load, so the
+    warning is written once, and again only after the file has existed."""
+    path = tmp_path / "theme.yaml"
+    with caplog.at_level("WARNING", logger="src.config"):
+        for _ in range(3):
+            load_theme(str(path))
+        assert caplog.text.count("Theme file not found") == 1
+
+        path.write_text("status:\n  up: \"#00ff00\"\n")
+        load_theme(str(path))
+        path.unlink()
+        load_theme(str(path))
+        assert caplog.text.count("Theme file not found") == 2
+
+
 def test_load_theme_invalid_yaml_returns_defaults(tmp_path):
     """load_theme should return defaults when YAML is invalid."""
     theme_path = tmp_path / "theme.yaml"
@@ -705,15 +695,13 @@ def test_numeric_field_unparseable_string_rejected(tmp_path):
         load_config(str(config_path))
 
 
-def test_numeric_field_env_substituted_string_coerced(tmp_path, monkeypatch):
-    """An ${ENV_VAR}-substituted numeric field arrives as a string and must be
+def test_numeric_field_written_in_quotes_is_coerced(tmp_path):
+    """A numeric field written in quotes arrives as a string and must be
     coerced to a real number, not left as str and crash arithmetic later
     deep in the monitoring loop."""
-    monkeypatch.setenv("INTERVAL", "5")
-    import yaml
     config_path = tmp_path / "config.yaml"
     with open(config_path, "w") as f:
-        f.write("global:\n  check_interval_minutes: ${INTERVAL}\n")
+        f.write('global:\n  check_interval_minutes: "5"\n')
     config = load_config(str(config_path))
     assert config["global"]["check_interval_minutes"] == 5
     assert isinstance(config["global"]["check_interval_minutes"], int)
@@ -811,11 +799,10 @@ def test_decimal_field_boolean_rejected(tmp_path):
         load_config(str(config_path))
 
 
-def test_decimal_field_env_substituted_string_coerced(tmp_path, monkeypatch):
-    monkeypatch.setenv("LATENCY_DP", "3")
+def test_decimal_field_written_in_quotes_is_coerced(tmp_path):
     config_path = tmp_path / "config.yaml"
     with open(config_path, "w") as f:
-        f.write("global:\n  latency_decimals: ${LATENCY_DP}\n")
+        f.write('global:\n  latency_decimals: "3"\n')
     config = load_config(str(config_path))
     assert config["global"]["latency_decimals"] == 3
     assert isinstance(config["global"]["latency_decimals"], int)
@@ -878,8 +865,7 @@ def test_http_monitor_expected_status_accepted(tmp_path):
 
 def test_http_monitor_expected_status_string_coerced_to_int(tmp_path):
     """Same numeric-coercion path as check_interval_minutes etc -- matters for
-    ${ENV_VAR}-substituted values, which always come out of substitution
-    as strings even when the field is conceptually numeric."""
+    a number written in quotes, which arrives as a string."""
     import yaml
     config_path = tmp_path / "config.yaml"
     with open(config_path, "w") as f:
@@ -1718,7 +1704,7 @@ def test_global_boolean_rejects_anything_else(tmp_path, field, value):
 def test_global_boolean_accepts_true_false_and_their_text_forms(
     tmp_path, field, text, expected
 ):
-    """Quoted text (what ${ENV_VAR} substitution produces) is converted,
+    """Quoted text is converted,
     so a quoted "false" is false and not truthy text."""
     (tmp_path / "config.yaml").write_text(f"global:\n  {field}: {text}\n")
     config = load_config(str(tmp_path / "config.yaml"))
@@ -2196,7 +2182,7 @@ def test_either_value_may_be_left_empty_on_purpose(tmp_path, ini, expected):
 
 def test_an_unknown_setting_in_a_credential_is_rejected(tmp_path):
     ini = _GOOD_CREDENTIAL + "token = abc\n"
-    with pytest.raises(ConfigError, match=r"unknown setting 'token'"):
+    with pytest.raises(ConfigError, match=r"has the setting 'token'"):
         load_config(_credentials_config(tmp_path, ini))
 
 
@@ -2878,3 +2864,90 @@ def test_undocumented_resume_mode_rejected(tmp_path):
 def test_resume_defaults_to_verify_when_absent(tmp_path):
     path = _write_split_config(tmp_path, maintenance=[_window()])
     assert "resume" not in load_config(path)["maintenance"][0]
+
+
+# --- A loaded config is reused until a file or the environment changes ----------------
+
+
+def _write_config_files(directory, check_interval=5, monitor_name="Test"):
+    import yaml
+
+    (directory / "config.yaml").write_text(
+        yaml.dump({"global": {"check_interval_minutes": check_interval}})
+    )
+    (directory / "monitors.yaml").write_text(
+        yaml.dump({"monitors": [
+            {"name": monitor_name, "type": "http", "url": "http://example.com"}
+        ]})
+    )
+    return str(directory / "config.yaml")
+
+
+def test_an_unchanged_config_is_not_read_again(tmp_path, monkeypatch):
+    from src import config as config_module
+
+    path = _write_config_files(tmp_path)
+    reads = []
+    original = config_module._read_config
+    monkeypatch.setattr(
+        config_module, "_read_config", lambda p: reads.append(p) or original(p)
+    )
+
+    first = load_config(path)
+    second = load_config(path)
+
+    assert len(reads) == 1
+    assert first == second
+
+
+def test_a_changed_file_is_read_on_the_next_call(tmp_path):
+    path = _write_config_files(tmp_path, check_interval=5)
+    assert load_config(path)["global"]["check_interval_minutes"] == 5
+
+    # The same size, written straight away, so the modification time and the size
+    # may not have changed. The contents have.
+    _write_config_files(tmp_path, check_interval=6)
+
+    assert load_config(path)["global"]["check_interval_minutes"] == 6
+
+
+def test_a_file_that_appears_or_disappears_is_noticed(tmp_path):
+    path = _write_config_files(tmp_path)
+    assert len(load_config(path)["monitors"]) == 1
+
+    (tmp_path / "monitors.yaml").unlink()
+
+    assert load_config(path)["monitors"] == []
+
+
+def test_a_changed_environment_variable_is_read_on_the_next_call(tmp_path, monkeypatch):
+    monkeypatch.setenv("SMTP_USER", "one")
+    assert _email_login_from(tmp_path, _EMAIL_OFF)[0] == "one"
+
+    monkeypatch.setenv("SMTP_USER", "two")
+    assert _email_login_from(tmp_path, _EMAIL_OFF)[0] == "two"
+
+
+def test_each_caller_gets_its_own_copy(tmp_path):
+    path = _write_config_files(tmp_path)
+
+    first = load_config(path)
+    first["monitors"][0]["name"] = "Changed by a caller"
+    first["monitors"].append({"name": "Extra"})
+    second = load_config(path)
+
+    assert second["monitors"][0]["name"] == "Test"
+    assert len(second["monitors"]) == 1
+
+
+def test_a_config_with_an_error_is_reported_every_time_and_not_kept(tmp_path):
+    (tmp_path / "config.yaml").write_text("global:\n  check_interval_minutes: 0\n")
+    path = str(tmp_path / "config.yaml")
+
+    with pytest.raises(ConfigError):
+        load_config(path)
+    with pytest.raises(ConfigError):
+        load_config(path)
+
+    (tmp_path / "config.yaml").write_text("global:\n  check_interval_minutes: 5\n")
+    assert load_config(path)["global"]["check_interval_minutes"] == 5

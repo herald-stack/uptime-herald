@@ -120,6 +120,7 @@ def test_dispatched_module_exposes_full_expected_surface():
         "delete_monitor", "get_monitor_stats", "get_aggregate_stats",
         "get_response_time_series", "get_hourly_bars",
         "get_server_version", "has_system_notice", "record_system_notice",
+        "insert_alert_log", "get_alerts_paginated",
     ]
     code = (
         "from src import db\n"

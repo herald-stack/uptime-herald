@@ -73,20 +73,20 @@
                     <div class="stat-cluster">
                         <h3 class="cluster-label">{% trans %}MONITORS{% endtrans %}</h3>
                         <div class="cluster-grid">
-                            <div class="metric-card{% if agg_stats.sites_down == 0 and agg_stats.sites_up > 0 %} up{% endif %}">
-                                <div class="value" data-stat="sites_up">{{ agg_stats.sites_up }}</div>
+                            <div class="metric-card{% if agg_stats.monitors_down == 0 and agg_stats.monitors_up > 0 %} up{% endif %}">
+                                <div class="value" data-stat="monitors_up">{{ agg_stats.monitors_up }}</div>
                                 <div class="label">{% trans %}UP{% endtrans %}</div>
                             </div>
-                            <div class="metric-card{% if agg_stats.sites_down > 0 %} down{% endif %}">
-                                <div class="value" data-stat="sites_down">{{ agg_stats.sites_down }}</div>
+                            <div class="metric-card{% if agg_stats.monitors_down > 0 %} down{% endif %}">
+                                <div class="value" data-stat="monitors_down">{{ agg_stats.monitors_down }}</div>
                                 <div class="label">{% trans %}DOWN{% endtrans %}</div>
                             </div>
                             <div class="metric-card">
-                                <div class="value" data-stat="sites_inactive">{{ agg_stats.sites_inactive }}</div>
+                                <div class="value" data-stat="monitors_inactive">{{ agg_stats.monitors_inactive }}</div>
                                 <div class="label">{% trans %}INACTIVE{% endtrans %}</div>
                             </div>
                             <div class="metric-card">
-                                <div class="value" data-stat="sites_maintenance">{{ agg_stats.sites_maintenance }}</div>
+                                <div class="value" data-stat="monitors_maintenance">{{ agg_stats.monitors_maintenance }}</div>
                                 <div class="label">{% trans %}MAINTENANCE{% endtrans %}</div>
                             </div>
                         </div>
@@ -260,7 +260,7 @@
 
     // --- Auto-refresh cycle ----------------------------------------------------------
     function autoRefresh() {
-        fetch('/api/status')
+        fetch('/api/status?bars=true')
             // See dashboard.html's autoRefresh(): a 503 config-error body
             // must not be decoded as a normal payload, or an unattended
             // kiosk display quietly shows an empty, all-zero install.

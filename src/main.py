@@ -13,11 +13,12 @@ from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from src import db, db_support
+from src import api_docs, db, db_support
 from src.alerts import dispatch_alerts
-from src.config import DEFAULT_MONITOR_TIMEOUT, get_display_tz, load_config
+from src.config import DEFAULT_MONITOR_TIMEOUT, VERSION, get_display_tz, load_config
 from src.dashboard import router as dashboard_router
 from src.maintenance import get_active_maintenance
 from src.monitors import MONITOR_TYPES
@@ -49,7 +50,23 @@ async def lifespan(_app: FastAPI):
         await shutdown()
 
 
-app = FastAPI(title="Uptime Monitor", lifespan=lifespan)
+# FastAPI would also serve /docs (Swagger UI) and /redoc (ReDoc), two pages that load
+# their scripts, styles, and fonts from third-party servers. Nothing Uptime Herald
+# serves contacts an outside server, so they are turned off. /openapi.json, the
+# machine-readable list of the API, stays.
+app = FastAPI(
+    title="Uptime Herald",
+    version=VERSION,
+    docs_url=None,
+    redoc_url=None,
+    lifespan=lifespan,
+)
+
+# Every response with a body is compressed for a client that sends
+# Accept-Encoding: gzip. The dashboard page and /api/status are mostly
+# repeated markup and JSON, which compress to a small fraction of their size.
+# Level 6 is the usual balance between size and time spent compressing.
+app.add_middleware(GZipMiddleware, minimum_size=1, compresslevel=6)
 
 STATIC_DIR = Path(__file__).parent / "static"
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -1074,6 +1091,14 @@ async def shutdown():
 
 
 # --------------------------------------------------------------------------------------
-@app.get("/health")
+@app.get(
+    "/health",
+    summary="Whether the web server is running",
+    description=(
+        "Answers {\"status\": \"ok\"} while the web server is running. It does not "
+        "say whether the configuration loads or the database can be reached."
+    ),
+    responses=api_docs.ok("The web server is running.", api_docs.HEALTH_OK),
+)
 async def health():
     return {"status": "ok"}

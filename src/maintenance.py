@@ -20,6 +20,7 @@ from src.config import (
     following_days_ahead,
     get_display_tz,
 )
+from src.config_keys import WINDOW_KEYS
 
 logger = logging.getLogger(__name__)
 
@@ -355,3 +356,19 @@ def get_active_maintenance(
             active.append(name)
 
     return active
+
+
+# --------------------------------------------------------------------------------------
+def describe_windows(config: dict) -> list[dict]:
+    """Return each maintenance window as written in maintenance.yaml, with
+    `resume` set to its default when the file does not write it, plus whether
+    the window is active right now (`active`)."""
+    tz = get_display_tz(config)
+    now_local = datetime.now(timezone.utc).astimezone(tz)
+    windows = []
+    for window in config.get("maintenance", []):
+        entry = {key: window[key] for key in WINDOW_KEYS if key in window}
+        entry.setdefault("resume", "verify")
+        entry["active"] = _window_active_now(window, now_local)
+        windows.append(entry)
+    return windows

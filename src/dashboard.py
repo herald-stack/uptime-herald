@@ -7,19 +7,21 @@ dashboard.py - Renders the dashboard, kiosk, and monitor pages.
 
 import asyncio
 import gettext
+import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Literal, Protocol, cast
 
 from fastapi import APIRouter, HTTPException, Query
+from fastapi import Path as PathParam
 from fastapi.responses import HTMLResponse
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
-from src import db
+from src import api_docs, db
 from src.config import VERSION, ConfigError, get_display_tz, load_config, load_theme
 from src.db import get_aggregate_stats
 from src.i18n import format_datetime, get_js_translations, get_translations
-from src.maintenance import get_active_maintenance
+from src.maintenance import describe_windows, get_active_maintenance
 from src.monitors.base import is_up
 from src.state import hourly_bar_scaffold
 
@@ -120,8 +122,8 @@ def _render_config_error(message: str) -> HTMLResponse:
     """Render the shared config-error page for dashboard()/kiosk().
 
     Used when load_config() raises ConfigError -- a predictable, operator-
-    fixable problem (bad YAML, a monitor missing a required field, an unset
-    ${ENV_VAR}, etc.) -- instead of falling back to an empty monitor list and
+    fixable problem (bad YAML, a monitor missing a required field, etc.) --
+    instead of falling back to an empty monitor list and
     rendering a normal-looking page with no sign anything is wrong. Other
     exceptions propagate as a real 500.
 
@@ -158,6 +160,27 @@ def _load_config_or_503() -> dict:
         return load_config(str(CONFIG_PATH))
     except ConfigError as e:
         raise HTTPException(status_code=503, detail=f"Configuration error: {e}")
+
+
+def _require_page(page: int, total_pages: int) -> None:
+    """Refuse a page after the last one with a 404.
+
+    Page 1 always exists: a list with nothing in it is page 1 of 1, so it
+    answers 200 with an empty list.
+    """
+    if page > total_pages:
+        raise HTTPException(status_code=404, detail="Page not found")
+
+
+def _require_monitor(config: dict, name: str) -> None:
+    """Refuse a monitor name that is not in monitors.yaml with a 404.
+
+    The checks, alerts, and response times of a monitor are stored by name, so
+    without this a misspelled name would answer with an empty list, which looks
+    the same as a monitor that has no data yet.
+    """
+    if not any(m["name"] == name for m in config.get("monitors", [])):
+        raise HTTPException(status_code=404, detail="Monitor not found")
 
 
 # The three fixed stat windows every page shows, alongside the operator's
@@ -230,11 +253,18 @@ def _bar_labels(config: dict, now: datetime) -> list[str]:
 
 
 # --------------------------------------------------------------------------------------
-async def _build_monitor_list(config: dict, now: datetime) -> list[dict]:
+async def _build_monitor_list(
+    config: dict,
+    now: datetime,
+    only: str | None = None,
+    with_bars: bool = True,
+) -> list[dict]:
     """Build the monitor list for sidebar rendering.
 
     Shared between the dashboard and kiosk routes to avoid
-    duplicating the data-gathering logic.
+    duplicating the data-gathering logic. With `only`, the list holds just the
+    monitor of that name. Without `with_bars`, the monitors carry no `bars`
+    and the hourly bar query is not run.
     """
     display_tz = get_display_tz(config)
     sidebar_period = config.get("global", {}).get(
@@ -246,7 +276,10 @@ async def _build_monitor_list(config: dict, now: datetime) -> list[dict]:
         "24h": 1, "7d": 7, "30d": 30, "period": stats_period,
     }
     sidebar_days = period_days_map.get(sidebar_period, stats_period)
-    monitor_configs = config.get("monitors", [])
+    monitor_configs = [
+        m for m in config.get("monitors", [])
+        if only is None or m["name"] == only
+    ]
     uptime_names = [
         m["name"] for m in monitor_configs
         if m.get("active", True) and sidebar_period != "none"
@@ -258,7 +291,8 @@ async def _build_monitor_list(config: dict, now: datetime) -> list[dict]:
         db.get_last_response_ms_many([m["name"] for m in monitor_configs]),
         db.get_hourly_bar_statuses(
             [m["name"] for m in monitor_configs], hours=LIST_BARS, now=now
-        ),
+        )
+        if with_bars else _no_bars(),
         db.get_uptime_pct_many(uptime_names, sidebar_days, uptime_decimals)
         if uptime_names else _no_uptimes(),
     )
@@ -268,7 +302,7 @@ async def _build_monitor_list(config: dict, now: datetime) -> list[dict]:
         expected_status = m.get("expected_status")
         state = states[m["name"]]
         response_ms = responses[m["name"]]
-        bars = bars_by_name[m["name"]]
+        bars = bars_by_name.get(m["name"])
         uptime_pct = uptimes.get(m["name"])
         last_check = state.last_check
         if last_check:
@@ -281,7 +315,7 @@ async def _build_monitor_list(config: dict, now: datetime) -> list[dict]:
         active_windows = get_active_maintenance(
             config, m["name"]
         ) if active else []
-        return {
+        monitor = {
             "name": m["name"],
             "type": m["type"],
             "active": active,
@@ -315,6 +349,9 @@ async def _build_monitor_list(config: dict, now: datetime) -> list[dict]:
             "bars": bars,
             "tags": m.get("tags", []),
         }
+        if not with_bars:
+            del monitor["bars"]
+        return monitor
 
     monitors = [_build_one(m) for m in monitor_configs]
 
@@ -336,6 +373,12 @@ async def _no_uptimes() -> dict:
 
 
 # --------------------------------------------------------------------------------------
+async def _no_bars() -> dict:
+    """Placeholder coroutine for the bar query when the bars are not wanted."""
+    return {}
+
+
+# --------------------------------------------------------------------------------------
 def _build_agg_stats(
     config: dict, monitors: list[dict]
 ) -> tuple[list[str], list[tuple[str, int]], dict]:
@@ -346,7 +389,7 @@ def _build_agg_stats(
         if m.get("active", True)
     ]
     inactive_count = len(monitors) - len(active_names)
-    sites_up = sum(
+    monitors_up = sum(
         1 for m in monitors
         if m["active"] and not m["in_maintenance"]
         and is_up(m["status"], m["expected_status"])
@@ -354,24 +397,24 @@ def _build_agg_stats(
     # _is_confirmed_down(), not a bare `not is_up(...)`, so a monitor that has
     # never been checked ("unknown" status, the brief window between being
     # added and its first check) isn't counted as DOWN -- see
-    # _is_confirmed_down()'s docstring. It is also excluded from sites_up
+    # _is_confirmed_down()'s docstring. It is also excluded from monitors_up
     # (is_up("unknown") is False) and is neither INACTIVE nor MAINTENANCE, so
     # for that window it is uncounted by all 4 stat cards instead of
     # miscounted into one.
-    sites_down = sum(
+    monitors_down = sum(
         1 for m in monitors
         if m["active"] and not m["in_maintenance"]
         and _is_confirmed_down(m["status"], m["expected_status"])
     )
-    sites_maintenance = sum(1 for m in monitors if m["in_maintenance"])
+    monitors_maintenance = sum(1 for m in monitors if m["in_maintenance"])
     stats_period = config.get("global", {}).get("stats_period_days", 90)
     periods, stats_period_key = _stats_periods(stats_period)
     return active_names, periods, {
-        "sites_up": sites_up,
-        "sites_down": sites_down,
-        "sites_inactive": inactive_count,
-        "sites_maintenance": sites_maintenance,
-        "sites_total": len(monitors),
+        "monitors_up": monitors_up,
+        "monitors_down": monitors_down,
+        "monitors_inactive": inactive_count,
+        "monitors_maintenance": monitors_maintenance,
+        "monitors_total": len(monitors),
         "stats_period": stats_period,
         # Also included as its own key (not just the top-level template
         # kwarg the page render passes separately) so /api/status's polled
@@ -382,7 +425,7 @@ def _build_agg_stats(
 
 
 # --------------------------------------------------------------------------------------
-@router.get("/", response_class=HTMLResponse)
+@router.get("/", response_class=HTMLResponse, include_in_schema=False)
 async def dashboard():
     """Main dashboard — status grid of all monitors."""
     try:
@@ -451,7 +494,7 @@ async def dashboard():
 
 
 # --------------------------------------------------------------------------------------
-@router.get("/kiosk", response_class=HTMLResponse)
+@router.get("/kiosk", response_class=HTMLResponse, include_in_schema=False)
 async def kiosk():
     """Kiosk mode — auto-rotating display for always-on screens.
 
@@ -569,8 +612,13 @@ def _compute_monitor_target(monitor_config: dict):
     return None, False
 
 
+# A monitor name can hold a slash ("example.com/health"), so the name in these
+# routes takes the rest of the path, not only one segment. Without that a
+# request for such a monitor never matched a route and answered 404.
 # --------------------------------------------------------------------------------------
-@router.get("/monitor/{name}", response_class=HTMLResponse)
+@router.get(
+    "/monitor/{name:path}", response_class=HTMLResponse, include_in_schema=False
+)
 async def monitor_detail(name: str):
     """Per-monitor detail page with check history."""
     # Same config-error page the dashboard/kiosk routes show. Fabricating
@@ -664,73 +712,255 @@ async def monitor_detail(name: str):
     return HTMLResponse(html)
 
 
+# The highest page number a request can ask for. The page number becomes an
+# OFFSET in the query, and a number beyond the range of the database's integer
+# type (a 20-digit page) made the query fail as an unhandled 500. A million
+# pages of up to 1000 rows is more than any table here holds.
+MAX_PAGE = 1_000_000
+
+# A monitor name has no control characters (the configuration check refuses
+# them), so no name that has one can exist. A NUL byte in particular makes
+# PostgreSQL fail the query, which would be an unhandled 500.
+NAME_PATTERN = r"^[^\x00-\x1f\x7f]*$"
+
+
 # --------------------------------------------------------------------------------------
-@router.get("/api/monitor/{name}/checks")
+@router.get(
+    "/api/monitor/{name:path}/checks",
+    summary="The checks of one monitor",
+    description=(
+        "A page of the checks of one monitor, newest first, as the check log on "
+        "the monitor's page shows them. The entries have no monitor member, "
+        "because each one belongs to the monitor in the path. A monitor that "
+        "does not exist, or a page after the last one, gives a 404."
+    ),
+    responses={
+        **api_docs.ok("A page of checks.", api_docs.MONITOR_CHECKS),
+        **api_docs.CONFIG_ERROR,
+        **api_docs.MONITOR_OR_PAGE_NOT_FOUND,
+    },
+)
 async def get_checks(
-    name: str,
-    page: int = Query(1, ge=1),
-    # 0 means "use global.checks_per_page"; the upper bound stops a
+    name: str = PathParam(pattern=NAME_PATTERN, description=api_docs.NAME),
+    page: int = Query(1, ge=1, le=MAX_PAGE, description=api_docs.PAGE),
+    # Left out means "use global.checks_per_page"; the upper bound stops a
     # ?per_page=100000000 from turning into a LIMIT that buffers the
     # entire checks table into memory for one request.
-    per_page: int = Query(0, ge=0, le=1000),
+    per_page: int | None = Query(
+        None, ge=1, le=1000, description=api_docs.PER_PAGE
+    ),
+    view_all_checks: bool | None = Query(
+        None, description=api_docs.VIEW_ALL_CHECKS
+    ),
 ):
-    """Return paginated checks for a monitor as JSON."""
+    """Return paginated checks for a monitor as JSON. `view_all_checks`
+    overrides the setting of the same name in config.yaml for this request."""
     config = _load_config_or_503()
+    _require_monitor(config, name)
     lang = config.get("global", {}).get("language", "en")
     display_tz = get_display_tz(config)
-    if per_page <= 0:
+    if per_page is None:
         per_page = config.get("global", {}).get("checks_per_page", 30)
-    view_all = config.get("global", {}).get("view_all_checks", False)
+    view_all = (
+        config.get("global", {}).get("view_all_checks", False)
+        if view_all_checks is None else view_all_checks
+    )
     result = await db.get_checks_paginated(
         name, page, per_page, state_changes_only=not view_all
     )
+    _require_page(page, result["total_pages"])
     for c in result["checks"]:
         c["time"] = _format_display_time(c["time"], lang, display_tz)
     return result
 
 
 # --------------------------------------------------------------------------------------
-@router.get("/api/monitor/{name}/response-times")
+@router.get(
+    "/api/monitor/{name:path}/response-times",
+    summary="The response times of one monitor",
+    description=(
+        "The checks of one monitor that were up, oldest first, with the time "
+        "each ran (in UTC) and how long it took. It is the data behind the "
+        "latency graph. A monitor that does not exist gives a 404."
+    ),
+    responses={
+        **api_docs.ok("The data for the latency graph.", api_docs.RESPONSE_TIMES),
+        **api_docs.CONFIG_ERROR,
+        **api_docs.NOT_FOUND,
+    },
+)
 async def get_response_times(
-    name: str,
+    name: str = PathParam(pattern=NAME_PATTERN, description=api_docs.NAME),
     # Bounded, not a bare `int = 168`: `hours` becomes a timedelta the
     # query subtracts from now(), and an absurd value (?hours=999999999)
     # pushes the cutoff below datetime.MINYEAR and raises OverflowError
     # -- an unhandled 500 from a public endpoint. 87600h is 10 years,
     # comfortably past any real retention setting.
-    hours: int = Query(168, ge=1, le=87600),
+    hours: int = Query(168, ge=1, le=87600, description=api_docs.HOURS),
 ):
     """Return response time data for the line graph."""
+    _require_monitor(_load_config_or_503(), name)
     data = await db.get_response_time_series(name, hours)
     return {"data": data}
 
 
 # --------------------------------------------------------------------------------------
-@router.get("/api/checks")
+@router.get(
+    "/api/checks",
+    summary="The checks of every monitor",
+    description=(
+        "A page of the checks of every monitor, newest first, as the check log "
+        "on the front page of the dashboard shows them."
+    ),
+    responses={
+        **api_docs.ok("A page of checks.", api_docs.CHECKS),
+        **api_docs.CONFIG_ERROR,
+        **api_docs.PAGE_NOT_FOUND,
+    },
+)
 async def get_all_checks(
-    page: int = Query(1, ge=1),
+    page: int = Query(1, ge=1, le=MAX_PAGE, description=api_docs.PAGE),
     # See get_checks() for why this is bounded.
-    per_page: int = Query(0, ge=0, le=1000),
+    per_page: int | None = Query(
+        None, ge=1, le=1000, description=api_docs.PER_PAGE
+    ),
+    view_all_checks: bool | None = Query(
+        None, description=api_docs.VIEW_ALL_CHECKS
+    ),
 ):
-    """Return paginated checks across all monitors as JSON."""
+    """Return paginated checks across all monitors as JSON. `view_all_checks`
+    overrides the setting of the same name in config.yaml for this request."""
     config = _load_config_or_503()
     lang = config.get("global", {}).get("language", "en")
     display_tz = get_display_tz(config)
-    if per_page <= 0:
+    if per_page is None:
         per_page = config.get("global", {}).get("checks_per_page", 30)
-    view_all = config.get("global", {}).get("view_all_checks", False)
+    view_all = (
+        config.get("global", {}).get("view_all_checks", False)
+        if view_all_checks is None else view_all_checks
+    )
     result = await db.get_all_checks_paginated(
         page, per_page, state_changes_only=not view_all
     )
+    _require_page(page, result["total_pages"])
     for c in result["checks"]:
         c["time"] = _format_display_time(c["time"], lang, display_tz)
     return result
 
 
 # --------------------------------------------------------------------------------------
-@router.get("/api/status")
-async def get_status():
+async def _alert_page(
+    page: int, per_page: int | None, monitor: str | None
+) -> dict:
+    """A page of the alert log, newest first, for one monitor or all.
+
+    Each entry is one channel tried for one alert: the time, the monitor, the
+    kind (down, recovery, or reminder), the channel, and whether the service
+    accepted it. The entries of one monitor leave out the monitor's name.
+    """
+    config = _load_config_or_503()
+    if monitor is not None:
+        _require_monitor(config, monitor)
+    lang = config.get("global", {}).get("language", "en")
+    display_tz = get_display_tz(config)
+    if per_page is None:
+        per_page = config.get("global", {}).get("checks_per_page", 30)
+    result = await db.get_alerts_paginated(page, per_page, monitor)
+    _require_page(page, result["total_pages"])
+    for alert in result["alerts"]:
+        alert["time"] = _format_display_time(alert["time"], lang, display_tz)
+        if monitor is not None:
+            # Every entry is for the monitor in the request, as for the checks
+            # of one monitor, so the name would only repeat it.
+            alert.pop("monitor", None)
+    return result
+
+
+# --------------------------------------------------------------------------------------
+@router.get(
+    "/api/alerts",
+    summary="The alerts of every monitor",
+    description=(
+        "A page of the alert history, newest first. Each entry is one channel "
+        "that was tried for one alert, and whether the channel accepted it."
+    ),
+    responses={
+        **api_docs.ok("A page of alerts.", api_docs.ALERTS),
+        **api_docs.CONFIG_ERROR,
+        **api_docs.PAGE_NOT_FOUND,
+    },
+)
+async def get_alerts(
+    page: int = Query(1, ge=1, le=MAX_PAGE, description=api_docs.PAGE),
+    # See get_checks() for why this is bounded.
+    per_page: int | None = Query(
+        None, ge=1, le=1000, description=api_docs.PER_PAGE
+    ),
+):
+    """Return a page of the alert log of every monitor as JSON."""
+    return await _alert_page(page, per_page, None)
+
+
+# --------------------------------------------------------------------------------------
+@router.get(
+    "/api/monitor/{name:path}/alerts",
+    summary="The alerts of one monitor",
+    description=(
+        "A page of the alert history of one monitor, newest first. The entries "
+        "have no monitor member, because each one belongs to the monitor in the "
+        "path. A monitor that does not exist, or a page after the last one, gives "
+        "a 404."
+    ),
+    responses={
+        **api_docs.ok("A page of alerts.", api_docs.MONITOR_ALERTS),
+        **api_docs.CONFIG_ERROR,
+        **api_docs.MONITOR_OR_PAGE_NOT_FOUND,
+    },
+)
+async def get_monitor_alerts(
+    name: str = PathParam(pattern=NAME_PATTERN, description=api_docs.NAME),
+    page: int = Query(1, ge=1, le=MAX_PAGE, description=api_docs.PAGE),
+    per_page: int | None = Query(
+        None, ge=1, le=1000, description=api_docs.PER_PAGE
+    ),
+):
+    """Return a page of the alert log of one monitor as JSON."""
+    return await _alert_page(page, per_page, name)
+
+
+# --------------------------------------------------------------------------------------
+@router.get(
+    "/api/status",
+    summary="The status of every monitor",
+    description=(
+        "Every monitor with its current status, and totals for all monitors in "
+        "agg_stats. health, tag, and type narrow the list of monitors, and the "
+        "totals still cover every monitor. The hourly bars are left out unless "
+        "bars is true."
+    ),
+    responses={
+        **api_docs.ok("Every monitor, and the totals.", api_docs.STATUS),
+        **api_docs.CONFIG_ERROR,
+    },
+)
+async def get_status(
+    health: Literal["up", "down", "nodata"] | None = Query(
+        None, description=api_docs.HEALTH
+    ),
+    tag: str | None = Query(None, description=api_docs.TAG),
+    type: Literal["http", "ping", "tcp"] | None = Query(
+        None, description=api_docs.TYPE
+    ),
+    bars: bool = Query(False, description=api_docs.BARS),
+):
     """Return lightweight status for all monitors.
+
+    `health`, `tag`, and `type` narrow the list of monitors in the answer.
+    The totals in `agg_stats` still cover every monitor.
+
+    The hourly bars of every monitor, and the labels of those hours, are the
+    largest part of the answer and are left out unless `bars` is true. The
+    dashboard and kiosk refresh ask for them.
 
     Used by dashboard auto-refresh to update row backgrounds, uptime
     bars, and aggregate stats in place without a full page reload.
@@ -742,7 +972,7 @@ async def get_status():
     config = _load_config_or_503()
 
     now = datetime.now(timezone.utc)
-    monitors = await _build_monitor_list(config, now)
+    monitors = await _build_monitor_list(config, now, with_bars=bars)
     active_names, periods, counts = _build_agg_stats(config, monitors)
     agg_stats = await get_aggregate_stats(
         active_names, periods,
@@ -751,8 +981,150 @@ async def get_status():
     )
     agg_stats.update(counts)
 
+    if health is not None:
+        monitors = [m for m in monitors if m["health"] == health]
+    if tag is not None:
+        wanted = tag.lower()
+        monitors = [m for m in monitors if wanted in m["tags"]]
+    if type is not None:
+        monitors = [m for m in monitors if m["type"] == type]
+
+    answer: dict = {"monitors": monitors}
+    if bars:
+        answer["bar_labels"] = _bar_labels(config, now)
+    answer["agg_stats"] = agg_stats
+    return answer
+
+
+# --------------------------------------------------------------------------------------
+@router.get(
+    "/api/monitor/{name:path}/status",
+    summary="The status of one monitor",
+    description=(
+        "The current status of one monitor, in the shape /api/status uses for "
+        "each monitor. The hourly bars are left out unless bars is true."
+    ),
+    responses={
+        **api_docs.ok("The monitor.", api_docs.MONITOR),
+        **api_docs.CONFIG_ERROR,
+        **api_docs.NOT_FOUND,
+    },
+)
+async def get_monitor_status(
+    name: str = PathParam(description=api_docs.NAME),
+    bars: bool = Query(False, description=api_docs.BARS_ONE),
+):
+    """Return the current status of one monitor, in the shape /api/status
+    uses for each monitor. The hourly bars, and the labels of those hours as
+    `bar_labels`, are left out unless `bars` is true."""
+    config = _load_config_or_503()
+    _require_monitor(config, name)
+    now = datetime.now(timezone.utc)
+    monitors = await _build_monitor_list(config, now, only=name, with_bars=bars)
+    monitor = monitors[0]
+    if bars:
+        monitor["bar_labels"] = _bar_labels(config, now)
+    return monitor
+
+
+# --------------------------------------------------------------------------------------
+@router.get(
+    "/api/monitors",
+    summary="The configured monitors",
+    description=(
+        "The monitors in monitors.yaml with what each one checks and how often. "
+        "A monitor's credentials are never returned."
+    ),
+    responses={
+        **api_docs.ok("The monitors.", api_docs.MONITORS),
+        **api_docs.CONFIG_ERROR,
+    },
+)
+async def get_monitors():
+    """Return the configured monitors: name, type, whether it is active, what
+    it checks, how often, and its tags. Credentials are never included."""
+    config = _load_config_or_503()
+    default_interval = config.get("global", {}).get("check_interval_minutes")
+    monitors = []
+    for m in config.get("monitors", []):
+        if m["type"] == "http":
+            target = m["url"]
+        elif m["type"] == "tcp":
+            target = f"{m['host']}:{m['port']}"
+        else:
+            target = m["host"]
+        monitors.append({
+            "name": m["name"],
+            "type": m["type"],
+            "active": m.get("active", True),
+            "target": target,
+            "check_interval_minutes": m.get(
+                "check_interval_minutes", default_interval
+            ),
+            "tags": m.get("tags", []),
+        })
+    return {"monitors": monitors}
+
+
+# --------------------------------------------------------------------------------------
+@router.get(
+    "/api/maintenance",
+    summary="The maintenance windows",
+    description=(
+        "The windows in maintenance.yaml, each with whether it is active now."
+    ),
+    responses={
+        **api_docs.ok("The windows.", api_docs.MAINTENANCE),
+        **api_docs.CONFIG_ERROR,
+    },
+)
+async def get_maintenance():
+    """Return the maintenance windows from maintenance.yaml, each with whether
+    it is active right now."""
+    config = _load_config_or_503()
+    return {"windows": describe_windows(config)}
+
+
+# --------------------------------------------------------------------------------------
+@router.get(
+    "/api/info",
+    summary="The running version and configuration state",
+    description=(
+        "The version of Uptime Herald, the database in use and its version, and "
+        "whether the configuration files load. It answers 200 when they do not, "
+        "and config.error holds the message."
+    ),
+    responses={
+        **api_docs.ok("The version and the state of the configuration.", api_docs.INFO),
+    },
+)
+async def get_info():
+    """Return the running version, the database in use, and whether the
+    configuration loads. A configuration error is reported in the answer and
+    is not turned into an error status."""
+    backend = os.environ.get("DB_BACKEND", "mariadb").strip().lower()
+    database = "postgresql" if backend in ("postgres", "postgresql") else "mariadb"
+    try:
+        database_version = await db.get_server_version()
+    except Exception:
+        database_version = None
+    # PostgreSQL reports its version as one number, 180007 for 18.7.
+    if (
+        database == "postgresql"
+        and database_version is not None
+        and database_version.isdigit()
+        and len(database_version) == 6
+    ):
+        number = int(database_version)
+        database_version = f"{number // 10000}.{number % 10000}"
+    try:
+        load_config(str(CONFIG_PATH))
+        config_state = {"ok": True, "error": None}
+    except ConfigError as e:
+        config_state = {"ok": False, "error": str(e)}
     return {
-        "monitors": monitors,
-        "bar_labels": _bar_labels(config, now),
-        "agg_stats": agg_stats,
+        "version": VERSION,
+        "database": database,
+        "database_version": database_version,
+        "config": config_state,
     }

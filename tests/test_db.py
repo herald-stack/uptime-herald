@@ -52,6 +52,7 @@ class FakeCursor:
         self._fetchall_results = list(fetchall_results or [])
         self.executed = []
         self.lastrowid = 1
+        self.rowcount = 0
 
     async def execute(self, sql, params=None):
         self.executed.append((sql, params))
@@ -210,16 +211,18 @@ async def test_writes_inside_transaction_use_the_shared_connection(monkeypatch):
         status="200", is_up=True, conn=tx_conn,
     )
 
-    # save_state, then insert_check: look up the previous check, insert the
-    # check, record it as a state change (it is the monitor's first), and add
-    # it to its hour in the summary -- all on the same connection, so they
-    # stay atomic
-    assert len(tx_cursor.executed) == 5
+    # save_state, then insert_check: count it in the total (first, before the
+    # transaction reads anything -- see insert_check), look up the previous
+    # check, insert the check, record it as a state change (it is the
+    # monitor's first), and add it to its hour in the summary -- all on the
+    # same connection, so they stay atomic
+    assert len(tx_cursor.executed) == 6
     assert "INSERT INTO monitors" in tx_cursor.executed[0][0]
-    assert "SELECT is_up FROM checks" in tx_cursor.executed[1][0]
-    assert "INSERT INTO checks" in tx_cursor.executed[2][0]
-    assert "INSERT INTO check_changes" in tx_cursor.executed[3][0]
-    assert "INSERT INTO check_hourly" in tx_cursor.executed[4][0]
+    assert "UPDATE check_total SET total = total + 1" in tx_cursor.executed[1][0]
+    assert "SELECT is_up FROM checks" in tx_cursor.executed[2][0]
+    assert "INSERT INTO checks" in tx_cursor.executed[3][0]
+    assert "INSERT INTO check_changes" in tx_cursor.executed[4][0]
+    assert "INSERT INTO check_hourly" in tx_cursor.executed[5][0]
     # Nothing leaked onto a separately-acquired pool connection.
     assert other_cursor.executed == []
 
@@ -236,7 +239,7 @@ async def test_writes_with_conn_do_not_need_a_pool(monkeypatch):
         status="200", is_up=True, conn=FakeConn(tx_cursor),
     )
 
-    assert len(tx_cursor.executed) == 4
+    assert len(tx_cursor.executed) == 5
 
 
 # --- Guard: functions must require an initialised pool --------------------------------
@@ -341,7 +344,7 @@ async def test_insert_check_serializes_details_to_json(monkeypatch):
         details={"verifying": True},
     )
 
-    sql, params = cur.executed[1]
+    sql, params = cur.executed[2]
     assert "INSERT INTO checks" in sql
     assert params[0] == "m1"
     assert params[2] == "up"
@@ -360,7 +363,7 @@ async def test_insert_check_no_details_is_null(monkeypatch):
         status="down", is_up=False, response_ms=None, error="timeout", details=None,
     )
 
-    _, params = cur.executed[1]
+    _, params = cur.executed[2]
     assert params[3] is False
     assert params[5] == "timeout"
     assert params[6] is None
@@ -376,7 +379,7 @@ async def test_prune_old_checks_deletes_when_positive(monkeypatch):
 
     await db.prune_old_checks("m1", 30)
 
-    assert len(cur.executed) == 2
+    assert len(cur.executed) == 3
     sql, params = cur.executed[0]
     assert "DELETE FROM checks" in sql
     assert params[0] == "m1"
@@ -385,6 +388,46 @@ async def test_prune_old_checks_deletes_when_positive(monkeypatch):
     assert "DELETE FROM check_hourly" in sql
     assert params[0] == "m1"
     assert params[1].minute == 0 and params[1].second == 0
+    # and so are the monitor's old alerts
+    sql, params = cur.executed[2]
+    assert "DELETE FROM alert_log" in sql
+    assert params[0] == "m1"
+
+
+@pytest.mark.asyncio
+async def test_prune_old_checks_takes_the_deleted_rows_off_the_counter(monkeypatch):
+    cur = FakeCursor()
+    cur.rowcount = 37
+    conn = FakeConn(cur)
+    monkeypatch.setattr(db, "_pool", FakePool(conn))
+
+    await db.prune_old_checks("m1", 30)
+
+    assert len(cur.executed) == 4
+    sql, params = cur.executed[3]
+    assert "UPDATE check_total" in sql and "GREATEST(total - %s, 0)" in sql
+    assert params == (37,)
+    # the delete and the counter change are one transaction
+    assert conn.calls == ["begin", "commit"]
+
+
+@pytest.mark.asyncio
+async def test_prune_old_checks_rolls_back_when_a_statement_fails(monkeypatch):
+    class _Failing(FakeCursor):
+        async def execute(self, sql, params=None):
+            await super().execute(sql, params)
+            if "DELETE FROM check_hourly" in sql:
+                raise RuntimeError("boom")
+
+    cur = _Failing()
+    cur.rowcount = 5
+    conn = FakeConn(cur)
+    monkeypatch.setattr(db, "_pool", FakePool(conn))
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await db.prune_old_checks("m1", 30)
+
+    assert conn.calls == ["begin", "rollback"]
 
 
 # --- get_all_monitor_names / delete_monitor -------------------------------------------
@@ -407,9 +450,35 @@ async def test_delete_monitor(monkeypatch):
 
     await db.delete_monitor("m1")
 
-    sql, params = cur.executed[0]
+    sql, params = cur.executed[1]
     assert "DELETE FROM monitors" in sql
     assert params == ("m1",)
+
+
+@pytest.mark.asyncio
+async def test_delete_monitor_takes_its_checks_off_the_counter(monkeypatch):
+    cur = FakeCursor(fetchone_results=[(120,)])
+    conn = FakeConn(cur)
+    monkeypatch.setattr(db, "_pool", FakePool(conn))
+
+    await db.delete_monitor("m1")
+
+    assert "SELECT COUNT(*) FROM checks WHERE monitor_name" in cur.executed[0][0]
+    assert "DELETE FROM monitors" in cur.executed[1][0]
+    sql, params = cur.executed[2]
+    assert "UPDATE check_total" in sql and "GREATEST(total - %s, 0)" in sql
+    assert params == (120,)
+    assert conn.calls == ["begin", "commit"]
+
+
+@pytest.mark.asyncio
+async def test_delete_monitor_leaves_the_counter_alone_without_checks(monkeypatch):
+    cur = FakeCursor(fetchone_results=[(0,)])
+    monkeypatch.setattr(db, "_pool", FakePool(FakeConn(cur)))
+
+    await db.delete_monitor("m1")
+
+    assert all("check_total" not in sql for sql, _ in cur.executed)
 
 
 # --- get_hourly_bars (bucketing/classification logic) ---------------------------------
@@ -541,8 +610,10 @@ async def _hourly_values(monkeypatch, **check):
     cur = FakeCursor()
     monkeypatch.setattr(db, "_pool", FakePool(FakeConn(cur)))
     await db.insert_check(monitor_name="m1", check_time="2026-09-11T10:42:07+00:00", **check)
-    sql, params = cur.executed[-1]
-    assert "INSERT INTO check_hourly" in sql
+    sql, params = next(
+        (sql, params) for sql, params in cur.executed
+        if "INSERT INTO check_hourly" in sql
+    )
     assert params[0] == "m1"
     assert params[1] == datetime(2026, 9, 11, 10, 0, tzinfo=timezone.utc)
     return params[2:]
@@ -794,6 +865,31 @@ async def test_get_all_checks_paginated_includes_monitor_name(monkeypatch):
     result = await db.get_all_checks_paginated(page=1, per_page=25)
 
     assert result["checks"][0]["monitor"] == "m1"
+
+
+@pytest.mark.asyncio
+async def test_get_all_checks_paginated_reads_the_total_from_the_counter(monkeypatch):
+    cur = FakeCursor(fetchone_results=[{"cnt": 9_999_999}], fetchall_results=[[]])
+    monkeypatch.setattr(db, "_pool", FakePool(FakeConn(cur)))
+
+    result = await db.get_all_checks_paginated(page=1, per_page=25)
+
+    assert "FROM check_total" in cur.executed[0][0]
+    assert all("COUNT(*)" not in sql for sql, _ in cur.executed)
+    assert result["total"] == 9_999_999
+
+
+@pytest.mark.asyncio
+async def test_get_all_checks_paginated_counts_the_table_without_a_counter(monkeypatch):
+    cur = FakeCursor(
+        fetchone_results=[None, {"cnt": 4}], fetchall_results=[[]],
+    )
+    monkeypatch.setattr(db, "_pool", FakePool(FakeConn(cur)))
+
+    result = await db.get_all_checks_paginated(page=1, per_page=25)
+
+    assert "COUNT(*) AS cnt FROM checks" in cur.executed[1][0]
+    assert result["total"] == 4
 
 
 @pytest.mark.asyncio
@@ -1057,8 +1153,8 @@ class _SchemaFakeCursor:
             raise self._alter_error
 
     async def fetchone(self):
-        """Only ever called for the checks.status length lookup, which is
-        the single SELECT init_schema() issues."""
+        """Called for the counter lookup, which finds the counter already
+        set, and for the checks.status length lookup."""
         return (self._status_len,)
 
 
@@ -1114,6 +1210,81 @@ async def test_init_schema_logs_successful_migration(monkeypatch):
     await db.init_schema()  # must not raise
 
     _assert_schema_work_happened(cur)
+
+
+@pytest.mark.asyncio
+async def test_init_schema_sets_the_counter_once_from_the_table(monkeypatch):
+    """The first start with the counter table counts the checks once. Later
+    starts find the counter and leave it alone."""
+
+    class _NoCounterYet(_SchemaFakeCursor):
+        async def fetchone(self):
+            if "FROM check_total" in self.executed[-1]:
+                return None
+            return await super().fetchone()
+
+    cur = _NoCounterYet(alter_error=None)
+    monkeypatch.setattr(db, "_pool", FakePool(FakeConn(cur)))
+    await db.init_schema()
+    assert any(
+        "INSERT IGNORE INTO check_total" in s and "COUNT(*) FROM checks" in s
+        for s in cur.executed
+    )
+
+    cur = _SchemaFakeCursor(alter_error=None)
+    monkeypatch.setattr(db, "_pool", FakePool(FakeConn(cur)))
+    await db.init_schema()
+    assert all("INSERT IGNORE INTO check_total" not in s for s in cur.executed)
+
+
+@pytest.mark.asyncio
+async def test_init_schema_ignores_the_drivers_already_exists_warnings(monkeypatch):
+    """MariaDB answers CREATE ... IF NOT EXISTS for something that exists with a
+    note, which the driver turns into a Python warning on every start. They
+    are ignored for the schema statements."""
+    import warnings
+
+    import aiomysql
+
+    class _NoisyCursor(_SchemaFakeCursor):
+        async def execute(self, sql):
+            await super().execute(sql)
+            if "CREATE " in sql:
+                warnings.warn(aiomysql.Warning(1050, "Table 'x' already exists"))
+
+    cur = _NoisyCursor(alter_error=None)
+    monkeypatch.setattr(db, "_pool", FakePool(FakeConn(cur)))
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        await db.init_schema()
+
+    assert caught == []
+    _assert_schema_work_happened(cur)
+
+
+@pytest.mark.asyncio
+async def test_init_schema_does_not_ignore_warnings_from_other_statements(monkeypatch):
+    """Only the schema statements are quiet. Anything the later migration
+    statements make the driver warn about still shows."""
+    import warnings
+
+    import aiomysql
+
+    class _NoisyUpdate(_SchemaFakeCursor):
+        async def execute(self, sql):
+            await super().execute(sql)
+            if sql.startswith("UPDATE checks SET is_up"):
+                warnings.warn(aiomysql.Warning(1265, "Data truncated"))
+
+    cur = _NoisyUpdate(alter_error=None)
+    monkeypatch.setattr(db, "_pool", FakePool(FakeConn(cur)))
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        await db.init_schema()
+
+    assert [str(w.message) for w in caught if "truncated" in str(w.message)]
 
 
 @pytest.mark.asyncio
@@ -1308,3 +1479,64 @@ def test_both_backends_use_db_connection_settings_not_literals():
         src = inspect.getsource(module.init_pool)
         assert "db_connection_settings()" in src, module.__name__
         assert "os.environ" not in inspect.getsource(module), module.__name__
+
+
+# --- the alert log --------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_insert_alert_log_writes_one_row_per_channel(monkeypatch):
+    cur = FakeCursor()
+    monkeypatch.setattr(db, "_pool", FakePool(FakeConn(cur)))
+
+    await db.insert_alert_log("m1", "down", [("email", True), ("discord", False)])
+
+    assert len(cur.executed) == 2
+    for (sql, params), (channel, accepted) in zip(
+        cur.executed, [("email", True), ("discord", False)]
+    ):
+        assert "INSERT INTO alert_log" in sql
+        assert params[1:] == ("m1", "down", channel, accepted)
+    assert cur.executed[0][1][0] == cur.executed[1][1][0]
+
+
+@pytest.mark.asyncio
+async def test_alert_log_functions_need_a_pool(monkeypatch):
+    monkeypatch.setattr(db, "_pool", None)
+    with pytest.raises(RuntimeError):
+        await db.insert_alert_log("m1", "down", [("email", True)])
+    with pytest.raises(RuntimeError):
+        await db.get_alerts_paginated()
+
+
+@pytest.mark.asyncio
+async def test_get_alerts_paginated_for_all_monitors(monkeypatch):
+    rows = [{
+        "sent_at": datetime(2026, 11, 27, 1, 28, tzinfo=timezone.utc),
+        "monitor_name": "m1", "kind": "down", "channel": "discord",
+        "accepted": 1,
+    }]
+    cur = FakeCursor(fetchone_results=[{"cnt": 41}], fetchall_results=[rows])
+    monkeypatch.setattr(db, "_pool", FakePool(FakeConn(cur)))
+
+    result = await db.get_alerts_paginated(page=2, per_page=20)
+
+    assert "WHERE" not in cur.executed[0][0]
+    assert cur.executed[1][1] == (20, 20)
+    assert result["total"] == 41 and result["total_pages"] == 3
+    assert result["alerts"] == [{
+        "time": "2026-11-27T01:28:00+00:00", "monitor": "m1", "kind": "down",
+        "channel": "discord", "accepted": True,
+    }]
+
+
+@pytest.mark.asyncio
+async def test_get_alerts_paginated_for_one_monitor(monkeypatch):
+    cur = FakeCursor(fetchone_results=[{"cnt": 0}], fetchall_results=[[]])
+    monkeypatch.setattr(db, "_pool", FakePool(FakeConn(cur)))
+
+    result = await db.get_alerts_paginated(monitor_name="m1")
+
+    assert cur.executed[0][1] == ("m1",)
+    assert cur.executed[1][1][0] == "m1"
+    assert result["alerts"] == [] and result["total_pages"] == 1

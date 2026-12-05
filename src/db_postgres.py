@@ -158,6 +158,22 @@ CREATE TABLE IF NOT EXISTS system_notices (
     sent_at     TIMESTAMPTZ  NOT NULL
 );
 
+-- One row for each alert channel the app tried for a monitor. See db_mariadb.py's
+-- twin for what each column holds.
+CREATE TABLE IF NOT EXISTS alert_log (
+    id            BIGSERIAL    PRIMARY KEY,
+    sent_at       TIMESTAMPTZ  NOT NULL,
+    monitor_name  VARCHAR(255) NOT NULL,
+    kind          VARCHAR(20)  NOT NULL,
+    channel       VARCHAR(40)  NOT NULL,
+    accepted      BOOLEAN      NOT NULL,
+    CONSTRAINT fk_alert_monitor
+        FOREIGN KEY (monitor_name) REFERENCES monitors(name)
+        ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_alert_time ON alert_log (sent_at);
+CREATE INDEX IF NOT EXISTS idx_alert_monitor_time ON alert_log (monitor_name, sent_at);
+
 -- One row per monitor per hour (UTC), kept up to date by insert_check().
 -- See db_mariadb.py's twin for what each column counts and why it exists.
 CREATE TABLE IF NOT EXISTS check_hourly (
@@ -917,11 +933,86 @@ async def prune_old_checks(monitor_name: str, retention_days: int) -> None:
             "WHERE monitor_name = $1 AND hour_start < $2",
             monitor_name, hour_floor(cutoff),
         )
+        await conn.execute(
+            "DELETE FROM alert_log WHERE monitor_name = $1 AND sent_at < $2",
+            monitor_name, cutoff,
+        )
     logger.debug(
         "Pruned checks older than %s for '%s'", cutoff, monitor_name
     )
 
 
+
+
+# --------------------------------------------------------------------------------------
+async def insert_alert_log(
+    monitor_name: str, kind: str, results: list[tuple[str, bool]]
+) -> None:
+    """Record the channels tried for one alert: (channel, accepted) for each."""
+    if _pool is None:
+        raise RuntimeError("DB pool not initialised")
+    now = datetime.now(timezone.utc)
+    async with _pool.acquire() as conn:
+        for channel, accepted in results:
+            await conn.execute(
+                "INSERT INTO alert_log "
+                "(sent_at, monitor_name, kind, channel, accepted) "
+                "VALUES ($1, $2, $3, $4, $5)",
+                now, monitor_name, kind, channel, bool(accepted),
+            )
+
+
+# --------------------------------------------------------------------------------------
+async def get_alerts_paginated(
+    page: int = 1, per_page: int = 25, monitor_name: str | None = None,
+) -> dict:
+    """Return a page of the alert log, newest first, for one monitor or all.
+
+    Returns:
+        {"alerts": [...], "total": int, "page": int,
+         "per_page": int, "total_pages": int}
+    """
+    if _pool is None:
+        raise RuntimeError("DB pool not initialised")
+    page = max(1, page)
+    offset = (page - 1) * per_page
+    async with _pool.acquire() as conn:
+        if monitor_name is not None:
+            total = await conn.fetchval(
+                "SELECT COUNT(*) FROM alert_log WHERE monitor_name = $1",
+                monitor_name,
+            )
+            rows = await conn.fetch(
+                "SELECT sent_at, monitor_name, kind, channel, accepted "
+                "FROM alert_log WHERE monitor_name = $1 "
+                "ORDER BY sent_at DESC, id DESC LIMIT $2 OFFSET $3",
+                monitor_name, per_page, offset,
+            )
+        else:
+            total = await conn.fetchval("SELECT COUNT(*) FROM alert_log")
+            rows = await conn.fetch(
+                "SELECT sent_at, monitor_name, kind, channel, accepted "
+                "FROM alert_log ORDER BY sent_at DESC, id DESC "
+                "LIMIT $1 OFFSET $2",
+                per_page, offset,
+            )
+    alerts = [
+        {
+            "time": _dt_to_iso(row["sent_at"]),
+            "monitor": row["monitor_name"],
+            "kind": row["kind"],
+            "channel": row["channel"],
+            "accepted": bool(row["accepted"]),
+        }
+        for row in rows
+    ]
+    return {
+        "alerts": alerts,
+        "total": total,
+        "page": page,
+        "per_page": per_page,
+        "total_pages": max(1, (total + per_page - 1) // per_page),
+    }
 
 
 # --------------------------------------------------------------------------------------

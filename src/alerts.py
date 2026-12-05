@@ -159,7 +159,9 @@ async def send_email_alert(
             start_tls=True,
             timeout=30,
         )
-        logger.info("Email alert sent for '%s': %s", monitor_name, status)
+        logger.info(
+            "Email alert sent for '%s', monitor status: %s", monitor_name, status
+        )
         return True
     except Exception as e:
         logger.error("Failed to send email alert for '%s': %s", monitor_name, e)
@@ -255,7 +257,7 @@ async def send_push_alert(
                 )
                 return False
             logger.info(
-                "Push alert sent for '%s' (%s): %s",
+                "Push alert sent for '%s' (%s), monitor status: %s",
                 monitor_name, channel_type, status,
             )
             return True
@@ -308,7 +310,7 @@ async def _send_telegram(
                 )
                 return False
             logger.info(
-                "Telegram push alert sent for '%s': %s",
+                "Telegram push alert sent for '%s', monitor status: %s",
                 monitor_name, status,
             )
             return True
@@ -385,7 +387,7 @@ async def _send_ntfy(
                 )
                 return False
             logger.info(
-                "ntfy push alert sent for '%s': %s",
+                "ntfy push alert sent for '%s', monitor status: %s",
                 monitor_name, status,
             )
             return True
@@ -429,14 +431,21 @@ def callmebot_url(channel: dict, text: str) -> str:
 def callmebot_accepted(status_code: int, text: str) -> bool:
     """Whether CallMeBot's reply means it accepted the message.
 
-    CallMeBot says so in the reply: "Message queued" (WhatsApp) or "Message
-    sent" (Signal and Facebook), with HTTP 200. A wrong API key gets an error
-    page instead, and its status code is no guide: HTTP 203 for WhatsApp, HTTP
-    200 for Facebook and for Signal. Counting only status codes of 400 and up as
-    failures would report all of them as sent, although nothing was delivered.
+    CallMeBot says so in the reply, with HTTP 200: "Message queued"
+    (WhatsApp) or "Message sent" (Signal and Facebook). Signal sometimes
+    answers only "Apikey Correct." and two emoji for a message it did
+    deliver, so that counts too. A wrong API key gets an error page instead,
+    and its status code is no guide: HTTP 203 for WhatsApp, HTTP 200 for
+    Facebook and for Signal. Counting only status codes of 400 and up as
+    failures would report all of them as sent, although nothing was
+    delivered. A reply that contains "ERROR" is never accepted.
     """
-    return status_code == 200 and (
-        "Message queued" in text or "Message sent" in text
+    if status_code != 200 or "ERROR" in text:
+        return False
+    return (
+        "Message queued" in text
+        or "Message sent" in text
+        or "Apikey Correct" in text
     )
 
 
@@ -489,7 +498,7 @@ async def _send_callmebot(
                 )
                 return False
             logger.info(
-                "CallMeBot push alert sent for '%s' (%s): %s",
+                "CallMeBot push alert sent for '%s' (%s), monitor status: %s",
                 monitor_name, channel_type, status,
             )
             return True
@@ -705,6 +714,32 @@ async def dispatch_alerts(
             results.append(False)  # attempted, did not succeed
         else:
             results.append(r)
+
+    # The channels that were tried, in the same order as the requests above:
+    # email first, then each push alert in the order it is listed.
+    channel_names = ["email"] + [
+        channel.get("type", "generic")
+        for channel in config["alerts"].get("push_alerts", [])
+    ]
+    if repeat_after is not None:
+        kind = "reminder"
+    elif is_up(new_status, expected_status):
+        kind = "recovery"
+    else:
+        kind = "down"
+    tried = [
+        (name, result)
+        for name, result in zip(channel_names, results)
+        if result is not None
+    ]
+    if tried:
+        try:
+            await db.insert_alert_log(monitor_name, kind, tried)
+        except Exception as e:
+            logger.warning(
+                "Could not record the alert for '%s' in the alert log: %s",
+                monitor_name, e,
+            )
 
     attempted = [r for r in results if r is not None]
     if not attempted:

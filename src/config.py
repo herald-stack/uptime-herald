@@ -27,7 +27,7 @@ from src.config_keys import PUSH_SECRET_KEYS, find_unknown_settings
 from src.hostnames import to_dns_name
 from src.i18n import DOMAIN, LOCALES_DIR
 
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +35,21 @@ logger = logging.getLogger(__name__)
 # --------------------------------------------------------------------------------------
 class ConfigError(Exception):
     """Configuration error."""
+
+
+# A problem found at startup that stops monitoring but not the web server, such
+# as a missing database setting. While one is set, load_config() raises it, so
+# the dashboard, the API, and /api/info report it like any other configuration
+# error. The reason it is not simply a failed startup: a container that exits
+# shows nothing but a traceback in its logs.
+_startup_problem: str | None = None
+
+
+# --------------------------------------------------------------------------------------
+def set_startup_problem(message: str | None) -> None:
+    """Set the startup problem load_config() reports, or clear it with None."""
+    global _startup_problem
+    _startup_problem = message
 
 
 # How long a check waits for a response when neither the monitor nor
@@ -1720,21 +1735,67 @@ def _validate_system_flag(entry: dict, label: str) -> None:
 
 
 # --------------------------------------------------------------------------------------
-def _apply_smtp_credentials_from_environment(email_cfg: dict) -> None:
-    """The SMTP username and password come only from SMTP_USER and
-    SMTP_PASSWORD in the environment, which the compose files pass in from
-    .env (an unset one arrives as an empty string, which counts as not set).
-    They are not alerts.yaml settings, so the credential is set in one place,
-    as a pair. A smtp_user or smtp_password written in alerts.yaml is rejected
-    earlier, as an unknown setting."""
-    for setting, variable in (
-        ("smtp_user", "SMTP_USER"),
-        ("smtp_password", "SMTP_PASSWORD"),
-    ):
+def _resolve_email_credentials(email_cfg: dict, credentials: dict) -> set[str]:
+    """Add the SMTP username and password of the email alert, and return the
+    label used.
+
+    The login is written in credentials.ini, and the email settings name its
+    label with `credentials`, as a push alert does. SMTP_USER and SMTP_PASSWORD
+    in the environment were where the login was read from before, and the
+    compose files pass an unset one in as an empty string, which counts as not
+    set. One that is set is an error that says where the login belongs, so it
+    is never ignored without a word. A username or password written in
+    alerts.yaml is rejected earlier, as an unknown setting. No message here
+    repeats a value.
+    """
+    leftover = [
+        name for name in ("SMTP_USER", "SMTP_PASSWORD") if os.environ.get(name)
+    ]
+    if leftover:
+        raise ConfigError(
+            f"{' and '.join(leftover)} {'is' if len(leftover) == 1 else 'are'} set "
+            f"in the environment, which is no longer where the SMTP login is read "
+            f"from — remove {'it' if len(leftover) == 1 else 'them'} from .env and "
+            f"from the environment section of docker-compose.yaml. Write the "
+            f"username and password under a [label] in {CREDENTIALS_FILE}, and "
+            f"name the label with 'credentials' in the email settings of "
+            f"alerts.yaml (https://uptimeherald.org/docs/credentials/#email-credentials)"
+        )
+    for setting in ("smtp_user", "smtp_password"):
         email_cfg.pop(setting, None)
-        value = os.environ.get(variable)
-        if value:
-            email_cfg[setting] = value
+    if "credentials" not in email_cfg:
+        return set()
+    label = email_cfg.pop("credentials")
+    where = "the email settings in alerts.yaml"
+    if not isinstance(label, str) or not label.strip():
+        raise ConfigError(
+            f"{where} has credentials {label!r} — expected the label of a "
+            f"credential in {CREDENTIALS_FILE}"
+        )
+    values = credentials.get(label.lower())
+    if values is None:
+        raise ConfigError(
+            f"{where} uses credentials '{label}', which is not a credential "
+            f"in {CREDENTIALS_FILE}"
+        )
+    unknown = sorted(set(values) - set(_CREDENTIAL_KEYS))
+    if unknown:
+        raise ConfigError(
+            f"{CREDENTIALS_FILE} [{label}] is used by {where} and has the "
+            f"setting {unknown[0]!r} — the email login takes only username "
+            f"and password"
+        )
+    missing = [k for k in _CREDENTIAL_KEYS if k not in values]
+    if missing:
+        raise ConfigError(
+            f"{CREDENTIALS_FILE} [{label}] is missing {' and '.join(missing)} — "
+            f"write both username and password; a value may be left empty "
+            f"(for example 'password =')"
+        )
+    for setting, key in (("smtp_user", "username"), ("smtp_password", "password")):
+        if values[key]:
+            email_cfg[setting] = values[key]
+    return {label.lower()}
 
 
 # The settings of one `recipients` entry of the email alert. Everything else
@@ -2634,6 +2695,8 @@ def load_config(path: str = "config.yaml") -> dict:
     changes what the next caller gets. A config with an error is never kept,
     so the error is reported each time.
     """
+    if _startup_problem is not None:
+        raise ConfigError(_startup_problem)
     key = (os.getcwd(), str(path))
     signature = _config_signature(path)
     cached = _CONFIG_CACHE.get(key)
@@ -2698,6 +2761,9 @@ def _read_config(path: str) -> dict:
     used_by_alerts = _resolve_push_alert_credentials(
         config["alerts"], config["credentials"]
     )
+    used_by_alerts |= _resolve_email_credentials(
+        config["alerts"].setdefault("email", {}), config["credentials"]
+    )
     _warn_unused_credentials(config, used_by_alerts)
 
     # Tags are not case sensitive: lowercase them all, then validate against
@@ -2708,7 +2774,6 @@ def _read_config(path: str) -> dict:
     allowed_tags = {t for t in config.get("tags", []) if isinstance(t, str)}
     _validate_tag_references(config, allowed_tags)
 
-    _apply_smtp_credentials_from_environment(config["alerts"].setdefault("email", {}))
     _validate_email_alert_config(config["alerts"]["email"])
     _validate_push_alert_channels(config["alerts"])
     _validate_maintenance_windows(config["maintenance"])

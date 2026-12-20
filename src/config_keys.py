@@ -54,7 +54,7 @@ MONITOR_TYPE_KEYS = {
 ALERTS_KEYS = ("email", "push_alerts")
 EMAIL_KEYS = (
     "smtp_host", "smtp_port", "from", "from_name", "subject_prefix",
-    "recipients",
+    "recipients", "credentials",
 )
 RECIPIENT_KEYS = ("to", "monitors", "tags", "enabled", "system")
 
@@ -101,8 +101,8 @@ _RENAMED = {
     "interval_minutes": "'check_interval_minutes'",
     "apikey": "'api_key'",
     "webhooks": "'push_alerts'",
-    "smtp_user": "SMTP_USER in your .env file",
-    "smtp_password": "SMTP_PASSWORD in your .env file",
+    "smtp_user": "'username' in a credential in credentials.ini",
+    "smtp_password": "'password' in a credential in credentials.ini",
 }
 
 # Where each setting name is valid, to tell someone whose setting is in the

@@ -7,6 +7,7 @@ main.py - Starts the web app and runs the monitoring loop.
 
 import asyncio
 import logging
+import os
 from contextlib import asynccontextmanager
 from functools import partial
 from datetime import datetime, timezone, tzinfo
@@ -18,16 +19,26 @@ from fastapi.staticfiles import StaticFiles
 
 from src import api_docs, db, db_support
 from src.alerts import dispatch_alerts
-from src.config import DEFAULT_MONITOR_TIMEOUT, VERSION, get_display_tz, load_config
+from src.config import (
+    DEFAULT_MONITOR_TIMEOUT,
+    VERSION,
+    get_display_tz,
+    load_config,
+    set_startup_problem,
+)
 from src.dashboard import router as dashboard_router
 from src.maintenance import get_active_maintenance
 from src.monitors import MONITOR_TYPES
 from src.monitors.base import is_up
+from src.state import db_connection_settings
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
+# httpx logs every request URL at INFO. Push alert URLs carry tokens and webhook
+# secrets, so only its warnings and errors are written to the container logs.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 # --------------------------------------------------------------------------------------
@@ -592,6 +603,19 @@ async def _dispatch_retry_confirmation_alert(
     """
     if result is None:
         return
+    # A retry sequence can run for several minutes. The alert channels are
+    # taken from the configuration as it is now, so an alert that was
+    # disabled, removed, or changed during the sequence is honored. If the
+    # configuration has an error, the one the sequence started with is used,
+    # as it is for the rest of monitoring.
+    try:
+        config = load_config(str(CONFIG_PATH))
+    except Exception as e:
+        logger.warning(
+            "Failed to reload config before alerting for '%s', using the "
+            "config from the start of its retry sequence: %s",
+            name, e,
+        )
     try:
         await dispatch_alerts(
             config=config,
@@ -1038,6 +1062,11 @@ _db_support_task: asyncio.Task | None = None
 
 
 # --------------------------------------------------------------------------------------
+def _running_as_root() -> bool:
+    return os.getuid() == 0
+
+
+# --------------------------------------------------------------------------------------
 async def startup():
     """Start the monitoring loop on app startup.
 
@@ -1045,6 +1074,34 @@ async def startup():
     file), not registered as an event handler itself.
     """
     global _supervisor_task, _db_support_task
+    # Uptime Herald never needs root. A user ID of 0 can only come from setting
+    # it that way, since the image runs as 1000 unless told otherwise.
+    if _running_as_root():
+        message = (
+            "Uptime Herald is running as root (user ID 0). It must not run as "
+            "root, so set UPTIMEHERALD_UID to your own user ID, or leave it out "
+            "to use 1000"
+        )
+        set_startup_problem(message + ".")
+        logger.error(
+            "Configuration error: %s. Monitoring is not running. After the "
+            "settings are fixed, recreate the container.", message,
+        )
+        return
+    # A missing or invalid database setting keeps the web server running, with
+    # no database and no monitoring, so the dashboard, /api/info, and the logs
+    # say what to fix. The settings are read from the environment, so fixing
+    # one means recreating the container.
+    try:
+        db_connection_settings()
+    except ValueError as e:
+        set_startup_problem(str(e))
+        logger.error(
+            "Configuration error: %s. Monitoring is not running. After the "
+            "settings are fixed, recreate the container.", str(e).rstrip("."),
+        )
+        return
+    set_startup_problem(None)
     await db.init_pool()
     await db.init_schema()
     _supervisor_task = asyncio.create_task(_monitoring_loop_supervisor())

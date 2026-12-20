@@ -6,6 +6,7 @@ test_alerts.py - Tests for src/alerts.py.
 """
 
 import asyncio
+import logging
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
@@ -1561,3 +1562,125 @@ async def test_a_failure_to_record_the_alert_does_not_stop_the_alert(caplog):
     assert "Could not record the alert for 'test'" in caplog.text
     # The cooldown is still saved: the alert itself went out.
     mock_save.assert_awaited_once()
+
+
+# --------------------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_push_alert_secret_not_in_logs(caplog):
+    """A push alert never writes its secret to the logs, on success or failure."""
+    import httpx
+
+    import src.main  # noqa: F401  (sets the httpx log level)
+
+    token = "123:not-a-real-bot-token"
+    real_client = httpx.AsyncClient
+
+    for code in (200, 401):
+        transport = httpx.MockTransport(
+            lambda request, code=code: httpx.Response(code, json={"ok": code == 200})
+        )
+
+        def client(*args, transport=transport, **kwargs):
+            return real_client(*args, transport=transport, **kwargs)
+
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG), patch(
+            "src.alerts.httpx.AsyncClient", client
+        ):
+            await send_push_alert(
+                channel={"type": "telegram", "bot_token": token, "chat_id": "-100"},
+                monitor_name="test-monitor",
+                status="down",
+                error="Connection refused",
+                response_ms=1500.0,
+                config={"global": {"language": "en"}},
+            )
+        assert caplog.records, "the alert should have logged its result"
+        assert token not in caplog.text
+
+
+# Each channel type that carries a secret, with every secret it carries. The webhook
+# types and ntfy hold it in the URL, ntfy also in a token or a login, and CallMeBot
+# in the API key that goes into the request URL.
+_SECRET_CHANNELS = {
+    "discord": (
+        {"type": "discord",
+         "url": "https://discord.example.test/api/webhooks/1/x-discord"},
+        ["x-discord"],
+    ),
+    "mattermost": (
+        {"type": "mattermost", "url": "https://chat.example.test/hooks/x-mattermost"},
+        ["x-mattermost"],
+    ),
+    "rocketchat": (
+        {"type": "rocketchat", "url": "https://chat.example.test/hooks/x-rocketchat"},
+        ["x-rocketchat"],
+    ),
+    "slack": (
+        {"type": "slack", "url": "https://hooks.example.test/services/x-slack"},
+        ["x-slack"],
+    ),
+    "generic": (
+        {"type": "generic", "url": "https://hooks.example.test/in?key=x-generic"},
+        ["x-generic"],
+    ),
+    "ntfy-token": (
+        {"type": "ntfy", "url": "https://ntfy.example.test/x-topic",
+         "token": "x-token"},
+        ["x-topic", "x-token"],
+    ),
+    "ntfy-login": (
+        {"type": "ntfy", "url": "https://ntfy.example.test/x-topic",
+         "username": "x-user", "password": "x-password"},
+        ["x-topic", "x-password"],
+    ),
+    "callmebot": (
+        {"type": "callmebot", "channel": "whatsapp", "phone": "+15550100",
+         "api_key": "x-apikey"},
+        ["x-apikey"],
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", list(_SECRET_CHANNELS))
+async def test_every_push_alert_type_keeps_its_secrets_out_of_the_logs(caplog, name):
+    """No push alert type writes a secret to the logs, whether the channel accepts
+    the message, refuses it, or can't be reached."""
+    import httpx
+
+    import src.main  # noqa: F401  (sets the httpx log level)
+
+    channel, secrets = _SECRET_CHANNELS[name]
+    real_client = httpx.AsyncClient
+
+    def unreachable(request):
+        raise httpx.ConnectError("connection refused", request=request)
+
+    handlers = {
+        "accepted": lambda request: httpx.Response(200, text="Message queued"),
+        "refused": lambda request: httpx.Response(401, text="Unauthorized"),
+        "unreachable": unreachable,
+    }
+    for outcome, handler in handlers.items():
+        transport = httpx.MockTransport(handler)
+
+        def client(*args, transport=transport, **kwargs):
+            return real_client(*args, transport=transport, **kwargs)
+
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG), patch(
+            "src.alerts.httpx.AsyncClient", client
+        ):
+            await send_push_alert(
+                channel=channel,
+                monitor_name="test-monitor",
+                status="down",
+                error="Connection refused",
+                response_ms=1500.0,
+                config={"global": {"language": "en"}},
+            )
+        assert caplog.records, f"the alert should have logged its result ({outcome})"
+        for secret in secrets:
+            assert secret not in caplog.text, f"{secret} was logged ({outcome})"
+

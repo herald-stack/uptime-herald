@@ -630,8 +630,11 @@ def test_the_old_block_level_email_settings_are_rejected(tmp_path):
         _load(tmp_path, alerts={"email": {"to": ["a@b.com"], "recipients": []}})
 
 
-def test_smtp_login_in_alerts_yaml_points_at_the_env_file(tmp_path):
-    with pytest.raises(ConfigError, match="'smtp_user' — use SMTP_USER in your .env file"):
+def test_smtp_login_in_alerts_yaml_points_at_credentials_ini(tmp_path):
+    with pytest.raises(
+        ConfigError,
+        match="'smtp_user' — use 'username' in a credential in credentials.ini",
+    ):
         _load(tmp_path, alerts={"email": {"smtp_user": "x", "recipients": []}})
 
 

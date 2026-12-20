@@ -13,8 +13,6 @@ services:
     volumes:
       - ./config:/app/config:ro
     environment:
-      - SMTP_USER=${SMTP_USER:-}
-      - SMTP_PASSWORD=${SMTP_PASSWORD:-}
       # DB_NAME, DB_USER, DB_PASSWORD, and the root password below have no
       # defaults. Copy mariadb.env.example to .env and fill them in.
       - DB_BACKEND=mariadb
@@ -35,16 +33,18 @@ services:
     restart: unless-stopped
 
   mariadb:
-    # `latest` follows MariaDB's newest release, so you get new versions
-    # as they ship. Some of those are short-term releases that are
-    # supported for only a few months; the app will warn you before your
-    # version stops being supported.
-    # If you'd rather stay on a long-term-support series, pin one:
-    #   image: mariadb:lts      (the current LTS series, moves to the next LTS)
-    #   image: mariadb:12.3     (stay on exactly this series)
-    # Supported versions and how to move between them:
+    # The "lts" tag follows MariaDB's current long-term-support release, which is
+    # supported for years, and moves to the next one when it comes out. If you'd
+    # rather stay on one release, pin it instead, for example:
+    #   image: mariadb:12.3     (stays on this release, patch updates only)
+    # The "latest" tag follows MariaDB's newest release. Some of those are
+    # short-term releases that are supported for only a few months.
+    # If your database already runs a newer release than "lts", such as 13.1,
+    # keep "latest" until the next long-term-support release. MariaDB can't
+    # move a database back to an older release.
+    # Additional info on supported versions and how to move between them:
     # https://uptimeherald.org/docs/databases/
-    image: mariadb:latest
+    image: mariadb:lts
     container_name: uptimeherald-mariadb
     volumes:
       - mariadb-data:/var/lib/mysql

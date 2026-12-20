@@ -13,8 +13,6 @@ services:
     volumes:
       - ./config:/app/config:ro
     environment:
-      - SMTP_USER=${SMTP_USER:-}
-      - SMTP_PASSWORD=${SMTP_PASSWORD:-}
       # DB_NAME, DB_USER, DB_PASSWORD, and the root password below have no
       # defaults. Copy postgres.env.example to .env and fill them in.
       - DB_BACKEND=postgres

@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from src import main
+from src.config import ConfigError, set_startup_problem
 from src.monitors.base import CheckResult
 from src.state import MonitorState
 
@@ -155,6 +156,26 @@ def _reset_main_module_state():
     for d in (main._retrying, main._busy, main._last_check_time,
               main._removal_timers, main._in_maintenance):
         d.clear()
+    set_startup_problem(None)
+
+
+@pytest.fixture(autouse=True)
+def _not_root(monkeypatch):
+    """The tests may run as root, which startup() refuses."""
+    monkeypatch.setattr(main, "_running_as_root", lambda: False)
+
+
+def _set_db_environment(monkeypatch, **overrides):
+    values = {
+        "DB_HOST": "db", "DB_PORT": "3306", "DB_NAME": "uh",
+        "DB_USER": "uh", "DB_PASSWORD": "not-a-real-password",
+    }
+    values.update(overrides)
+    for name, value in values.items():
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
 
 
 # --- Foreign-key regression tests -----------------------------------------------------
@@ -888,6 +909,60 @@ async def test_dispatch_retry_confirmation_alert_none_result_is_noop(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_dispatch_retry_confirmation_alert_uses_current_config(monkeypatch):
+    """An alert disabled while a retry sequence runs is not sent: the alert
+    channels come from the configuration at the time of sending, not from the
+    copy the sequence started with."""
+    started_with = _base_config()
+    started_with["alerts"]["push_alerts"] = [
+        {"type": "generic", "url": "http://example.com/hook", "enabled": True}
+    ]
+    current = _base_config()
+    current["alerts"]["push_alerts"] = [
+        {"type": "generic", "url": "http://example.com/hook", "enabled": False}
+    ]
+    monkeypatch.setattr(main, "load_config", lambda path: current)
+    dispatch_mock = AsyncMock()
+    monkeypatch.setattr(main, "dispatch_alerts", dispatch_mock)
+
+    await main._dispatch_retry_confirmation_alert(
+        config=started_with,
+        name="m1",
+        state=MonitorState(name="m1", type="tcp"),
+        expected_new_status="down",
+        result=CheckResult(status="down", response_ms=5.0),
+    )
+
+    dispatch_mock.assert_called_once()
+    assert dispatch_mock.call_args.kwargs["config"] is current
+
+
+@pytest.mark.asyncio
+async def test_dispatch_retry_confirmation_alert_config_error_uses_start(monkeypatch):
+    """If the configuration has an error when the sequence ends, the alert
+    uses the configuration the sequence started with."""
+    started_with = _base_config()
+
+    def broken(path):
+        raise ValueError("bad config")
+
+    monkeypatch.setattr(main, "load_config", broken)
+    dispatch_mock = AsyncMock()
+    monkeypatch.setattr(main, "dispatch_alerts", dispatch_mock)
+
+    await main._dispatch_retry_confirmation_alert(
+        config=started_with,
+        name="m1",
+        state=MonitorState(name="m1", type="tcp"),
+        expected_new_status="down",
+        result=CheckResult(status="down", response_ms=5.0),
+    )
+
+    dispatch_mock.assert_called_once()
+    assert dispatch_mock.call_args.kwargs["config"] is started_with
+
+
+@pytest.mark.asyncio
 async def test_dispatch_retry_confirmation_alert_swallows_failure(monkeypatch):
     dispatch_mock = AsyncMock(side_effect=RuntimeError("webhook down"))
     monkeypatch.setattr(main, "dispatch_alerts", dispatch_mock)
@@ -1411,6 +1486,7 @@ async def test_lifespan_startup_then_shutdown_ordering(monkeypatch):
     monkeypatch.setattr(main.db, "init_schema", fake_init_schema)
     monkeypatch.setattr(main.db, "close_pool", fake_close_pool)
     monkeypatch.setattr(main, "_monitoring_loop_supervisor", fake_supervisor)
+    _set_db_environment(monkeypatch)
 
     await main.startup()
     await asyncio.sleep(0)  # let the supervisor task actually start
@@ -1423,6 +1499,96 @@ async def test_lifespan_startup_then_shutdown_ordering(monkeypatch):
         "supervisor_cancelled",
         "close_pool",
     ], events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["DB_HOST", "DB_NAME", "DB_USER", "DB_PASSWORD"])
+async def test_startup_with_a_missing_database_setting_reports_it(
+    monkeypatch, caplog, name
+):
+    """A missing database setting does not stop the web server. Nothing connects
+    to the database or starts monitoring, and the configuration error names the
+    setting on the dashboard, in /api/info, and in the logs."""
+    _set_db_environment(monkeypatch, **{name: None})
+    init_pool = AsyncMock()
+    monkeypatch.setattr(main.db, "init_pool", init_pool)
+    monkeypatch.setattr(main.db, "init_schema", AsyncMock())
+    monkeypatch.setattr(main.db, "close_pool", AsyncMock())
+    main._supervisor_task = None
+    main._db_support_task = None
+
+    with caplog.at_level("ERROR"):
+        await main.startup()
+
+    init_pool.assert_not_called()
+    assert main._supervisor_task is None
+    assert main._db_support_task is None
+    assert name in caplog.text
+    assert "Monitoring is not running" in caplog.text
+    with pytest.raises(ConfigError, match=name):
+        main.load_config("config/config.yaml")
+    await main.shutdown()  # must not raise with no pool and no tasks
+
+
+@pytest.mark.asyncio
+async def test_startup_with_a_bad_database_port_reports_it(monkeypatch, caplog):
+    _set_db_environment(monkeypatch, DB_PORT="not-a-number")
+    monkeypatch.setattr(main.db, "init_pool", AsyncMock())
+    with caplog.at_level("ERROR"):
+        await main.startup()
+    assert "DB_PORT must be an integer" in caplog.text
+    assert "integer, got 'not-a-number'. Monitoring" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_startup_clears_an_earlier_database_problem(monkeypatch):
+    """Once the settings are right, load_config() works again."""
+    set_startup_problem("Required database setting(s) not set: DB_PASSWORD.")
+    _set_db_environment(monkeypatch)
+    monkeypatch.setattr(main.db, "init_pool", AsyncMock())
+    monkeypatch.setattr(main.db, "init_schema", AsyncMock())
+    monkeypatch.setattr(main.db, "close_pool", AsyncMock())
+    monkeypatch.setattr(main, "_monitoring_loop_supervisor", AsyncMock())
+    monkeypatch.setattr(main, "_db_support_notice_loop", AsyncMock())
+    await main.startup()
+    try:
+        main.load_config("no-such-folder/config.yaml")  # a missing file, not the problem
+    except ConfigError as e:
+        assert "DB_PASSWORD" not in str(e)
+    finally:
+        await main.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_startup_refuses_to_run_as_root(monkeypatch, caplog):
+    _set_db_environment(monkeypatch)
+    monkeypatch.setattr(main, "_running_as_root", lambda: True)
+    init_pool = AsyncMock()
+    monkeypatch.setattr(main.db, "init_pool", init_pool)
+    with caplog.at_level("ERROR"):
+        await main.startup()
+    assert "running as root (user ID 0)" in caplog.text
+    assert "UPTIMEHERALD_UID" in caplog.text
+    init_pool.assert_not_called()
+    with pytest.raises(ConfigError, match="running as root"):
+        main.load_config("no-such-folder/config.yaml")
+    set_startup_problem(None)
+
+
+@pytest.mark.asyncio
+async def test_startup_runs_as_any_other_user(monkeypatch):
+    _set_db_environment(monkeypatch)
+    monkeypatch.setattr(main, "_running_as_root", lambda: False)
+    monkeypatch.setattr(main.db, "init_pool", AsyncMock())
+    monkeypatch.setattr(main.db, "init_schema", AsyncMock())
+    monkeypatch.setattr(main.db, "close_pool", AsyncMock())
+    monkeypatch.setattr(main, "_monitoring_loop_supervisor", AsyncMock())
+    monkeypatch.setattr(main, "_db_support_notice_loop", AsyncMock())
+    await main.startup()
+    try:
+        main.db.init_pool.assert_called_once()
+    finally:
+        await main.shutdown()
 
 
 @pytest.mark.asyncio

@@ -44,6 +44,12 @@ RUN groupadd --system --gid 1000 uptimeherald \
     && useradd --system --uid 1000 --gid uptimeherald --home-dir /app \
        --no-create-home --shell /usr/sbin/nologin uptimeherald
 
+# The container can run as any user ID, set with the user: line in compose. A
+# user ID with no entry in /etc/passwd has no name, and Python fails with "No
+# username set in the environment" when a database driver is imported. Python
+# reads the name from USER first, so it is set here.
+ENV USER=uptimeherald
+
 WORKDIR /app
 
 COPY requirements.txt .

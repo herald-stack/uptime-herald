@@ -225,3 +225,41 @@ async def test_http_sends_no_credential_by_default():
     with patch("httpx.AsyncClient.get", get):
         await check_http(url=url, timeout=10)
     assert get.call_args.kwargs["auth"] is None
+
+
+@pytest.mark.asyncio
+async def test_http_check_keeps_its_credential_out_of_the_logs(caplog):
+    """A check that sends a login writes neither the password nor the encoded login
+    to the logs, whether the page answers, refuses the login, or can't be reached."""
+    import base64
+    import logging
+
+    import src.main  # noqa: F401  (sets the httpx log level)
+
+    password = "x-monitor-password"
+    encoded = base64.b64encode(f"monitor:{password}".encode()).decode()
+    real_client = httpx.AsyncClient
+
+    def unreachable(request):
+        raise httpx.ConnectError("connection refused", request=request)
+
+    handlers = {
+        "answers": lambda request: httpx.Response(200, text="ok"),
+        "refuses the login": lambda request: httpx.Response(401, text="no"),
+        "unreachable": unreachable,
+    }
+    for outcome, handler in handlers.items():
+        transport = httpx.MockTransport(handler)
+
+        def client(*args, transport=transport, **kwargs):
+            return real_client(*args, transport=transport, **kwargs)
+
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG), patch("httpx.AsyncClient", client):
+            await check_http(
+                url="http://example.test/admin", timeout=2,
+                auth=("monitor", password),
+            )
+        assert password not in caplog.text, f"the password was logged ({outcome})"
+        assert encoded not in caplog.text, f"the encoded login was logged ({outcome})"
+

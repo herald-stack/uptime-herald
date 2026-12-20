@@ -160,7 +160,7 @@ RESPONSE_TIMES = {
 ALERTS = _page("alerts", {"monitor": "Website", **_ALERT})
 MONITOR_ALERTS = _page("alerts", _ALERT)
 INFO = {
-    "version": "1.0.2",
+    "version": "1.0.3",
     "database": "mariadb",
     "database_version": "12.3.3-MariaDB-ubu2404",
     "config": {"ok": True, "error": None},

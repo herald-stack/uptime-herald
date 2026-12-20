@@ -2049,34 +2049,83 @@ def test_host_on_an_http_monitor_is_rejected(tmp_path):
 # --- SMTP credential from the environment ---------------------------------------------
 
 
-def _email_login_from(tmp_path, alerts_yaml=""):
+def _email_login_from(tmp_path, alerts_yaml="", credentials_ini=None):
     (tmp_path / "config.yaml").write_text("global:\n  stats_period_days: 90\n")
     if alerts_yaml:
         (tmp_path / "alerts.yaml").write_text(alerts_yaml)
+    if credentials_ini is not None:
+        (tmp_path / "credentials.ini").write_text(credentials_ini)
     config = load_config(str(tmp_path / "config.yaml"))
     email = config["alerts"]["email"]
     return email.get("smtp_user"), email.get("smtp_password")
 
 
 _EMAIL_OFF = "alerts:\n  email:\n    recipients: []\n"
+_EMAIL_WITH_LOGIN = (
+    "alerts:\n  email:\n    credentials: mail-login\n    recipients: []\n"
+)
+_MAIL_LOGIN_INI = "[mail-login]\nusername = user-ini\npassword = pass-ini\n"
 
 
-def test_smtp_login_comes_from_the_environment(tmp_path, monkeypatch):
-    monkeypatch.setenv("SMTP_USER", "user-env")
-    monkeypatch.setenv("SMTP_PASSWORD", "pass-env")
-    assert _email_login_from(tmp_path, _EMAIL_OFF) == ("user-env", "pass-env")
+@pytest.fixture(autouse=True)
+def _no_smtp_in_the_environment(monkeypatch):
+    """A developer's own environment must not decide these tests."""
+    monkeypatch.delenv("SMTP_USER", raising=False)
+    monkeypatch.delenv("SMTP_PASSWORD", raising=False)
 
 
-def test_smtp_login_from_the_environment_works_without_an_alerts_file(
-    tmp_path, monkeypatch
+def test_smtp_login_comes_from_credentials_ini(tmp_path):
+    assert _email_login_from(
+        tmp_path, _EMAIL_WITH_LOGIN, _MAIL_LOGIN_INI
+    ) == ("user-ini", "pass-ini")
+
+
+def test_smtp_login_label_is_not_case_sensitive(tmp_path):
+    yaml_text = "alerts:\n  email:\n    credentials: Mail-Login\n    recipients: []\n"
+    assert _email_login_from(tmp_path, yaml_text, _MAIL_LOGIN_INI) == (
+        "user-ini", "pass-ini"
+    )
+
+
+def test_smtp_login_stays_unset_without_a_credentials_setting(tmp_path):
+    assert _email_login_from(tmp_path, _EMAIL_OFF, _MAIL_LOGIN_INI) == (None, None)
+
+
+def test_smtp_login_stays_unset_when_nothing_is_configured(tmp_path):
+    assert _email_login_from(tmp_path) == (None, None)
+
+
+def test_smtp_login_with_empty_values_is_left_unset(tmp_path):
+    ini = "[mail-login]\nusername =\npassword =\n"
+    assert _email_login_from(tmp_path, _EMAIL_WITH_LOGIN, ini) == (None, None)
+
+
+def test_the_email_credential_is_not_reported_as_unused(tmp_path, caplog):
+    with caplog.at_level("WARNING"):
+        _email_login_from(tmp_path, _EMAIL_WITH_LOGIN, _MAIL_LOGIN_INI)
+    assert "mail-login" not in caplog.text
+
+
+@pytest.mark.parametrize("variable", ["SMTP_USER", "SMTP_PASSWORD"])
+def test_smtp_login_left_in_the_environment_is_an_error(
+    tmp_path, monkeypatch, variable
 ):
-    monkeypatch.setenv("SMTP_USER", "user-env")
-    monkeypatch.setenv("SMTP_PASSWORD", "pass-env")
-    assert _email_login_from(tmp_path) == ("user-env", "pass-env")
+    monkeypatch.setenv(variable, "secret-env-value")
+    with pytest.raises(ConfigError, match=f"{variable} is set in the environment") as e:
+        _email_login_from(tmp_path, _EMAIL_OFF)
+    assert "credentials.ini" in str(e.value)
+    assert "secret-env-value" not in str(e.value)
+
+
+def test_both_smtp_variables_left_in_the_environment_are_named(tmp_path, monkeypatch):
+    monkeypatch.setenv("SMTP_USER", "u")
+    monkeypatch.setenv("SMTP_PASSWORD", "p")
+    with pytest.raises(ConfigError, match="SMTP_USER and SMTP_PASSWORD are set"):
+        _email_login_from(tmp_path, _EMAIL_OFF)
 
 
 @pytest.mark.parametrize("value", [None, ""])
-def test_smtp_login_stays_unset_when_the_environment_has_none(
+def test_smtp_variables_that_are_unset_or_empty_are_not_an_error(
     tmp_path, monkeypatch, value
 ):
     """Compose passes an unset SMTP_USER / SMTP_PASSWORD in as an empty string."""
@@ -2088,22 +2137,41 @@ def test_smtp_login_stays_unset_when_the_environment_has_none(
     assert _email_login_from(tmp_path, _EMAIL_OFF) == (None, None)
 
 
-def test_smtp_user_alone_in_the_environment_is_used(tmp_path, monkeypatch):
-    monkeypatch.setenv("SMTP_USER", "user-env")
-    monkeypatch.delenv("SMTP_PASSWORD", raising=False)
-    assert _email_login_from(tmp_path, _EMAIL_OFF) == ("user-env", None)
+def test_email_credentials_naming_a_missing_label_is_an_error(tmp_path):
+    with pytest.raises(ConfigError, match="uses credentials 'mail-login', which is not"):
+        _email_login_from(tmp_path, _EMAIL_WITH_LOGIN)
 
 
-@pytest.mark.parametrize("name,env", [
-    ("smtp_user", "SMTP_USER"), ("smtp_password", "SMTP_PASSWORD"),
+@pytest.mark.parametrize("label", ["", "  ", 5, ["a"]])
+def test_email_credentials_that_is_not_a_label_is_an_error(tmp_path, label):
+    yaml_text = f"alerts:\n  email:\n    credentials: {label!r}\n    recipients: []\n"
+    with pytest.raises(ConfigError, match="has credentials"):
+        _email_login_from(tmp_path, yaml_text, _MAIL_LOGIN_INI)
+
+
+def test_email_credential_missing_the_password_is_an_error(tmp_path):
+    with pytest.raises(ConfigError, match=r"\[mail-login\] is missing password"):
+        _email_login_from(
+            tmp_path, _EMAIL_WITH_LOGIN, "[mail-login]\nusername = user-ini\n"
+        )
+
+
+def test_email_credential_with_another_setting_is_an_error(tmp_path):
+    ini = _MAIL_LOGIN_INI + "token = x\n"
+    with pytest.raises(ConfigError, match="takes only username and password"):
+        _email_login_from(tmp_path, _EMAIL_WITH_LOGIN, ini)
+
+
+@pytest.mark.parametrize("name,hint", [
+    ("smtp_user", "'username'"), ("smtp_password", "'password'"),
 ])
-def test_smtp_login_in_the_yaml_is_rejected(tmp_path, monkeypatch, name, env):
-    """These two are not settings: the credential comes from .env. A value
-    left in the file is an error that says so."""
-    monkeypatch.setenv("SMTP_USER", "user-env")
-    monkeypatch.setenv("SMTP_PASSWORD", "pass-env")
+def test_smtp_login_in_the_yaml_is_rejected(tmp_path, name, hint):
+    """These two are not settings: the login is a credential in credentials.ini.
+    A value left in the file is an error that says so."""
     yaml_text = _EMAIL_OFF + f'    {name}: "from-yaml"\n'
-    with pytest.raises(ConfigError, match=f"'{name}' — use {env} in your .env file"):
+    with pytest.raises(
+        ConfigError, match=f"'{name}' — use {hint} in a credential in credentials.ini"
+    ):
         _email_login_from(tmp_path, yaml_text)
 
 
@@ -2921,11 +2989,23 @@ def test_a_file_that_appears_or_disappears_is_noticed(tmp_path):
 
 
 def test_a_changed_environment_variable_is_read_on_the_next_call(tmp_path, monkeypatch):
-    monkeypatch.setenv("SMTP_USER", "one")
-    assert _email_login_from(tmp_path, _EMAIL_OFF)[0] == "one"
+    assert _email_login_from(tmp_path, _EMAIL_OFF) == (None, None)
 
-    monkeypatch.setenv("SMTP_USER", "two")
-    assert _email_login_from(tmp_path, _EMAIL_OFF)[0] == "two"
+    monkeypatch.setenv("SMTP_USER", "one")
+    with pytest.raises(ConfigError, match="SMTP_USER is set in the environment"):
+        _email_login_from(tmp_path, _EMAIL_OFF)
+
+    monkeypatch.delenv("SMTP_USER")
+    assert _email_login_from(tmp_path, _EMAIL_OFF) == (None, None)
+
+
+def test_a_changed_email_credential_is_read_on_the_next_call(tmp_path):
+    first = _email_login_from(tmp_path, _EMAIL_WITH_LOGIN, _MAIL_LOGIN_INI)
+    second = _email_login_from(
+        tmp_path, _EMAIL_WITH_LOGIN, "[mail-login]\nusername = new\npassword = new2\n"
+    )
+    assert first == ("user-ini", "pass-ini")
+    assert second == ("new", "new2")
 
 
 def test_each_caller_gets_its_own_copy(tmp_path):

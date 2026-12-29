@@ -13,7 +13,7 @@ name belongs ("'timeout' belongs in ...") or what it is probably a typo of
 
 theme.yaml is not checked here: its design is that a bad value falls back to
 its default, so an unknown name there is only logged (see load_theme).
-credentials.ini checks its own names.
+The names in a credential are checked where it is used (see src/config.py).
 
 The lists have to match the code that reads each setting. A test compares the
 global list with DEFAULTS, so a new global setting cannot be left off it.
@@ -58,7 +58,9 @@ EMAIL_KEYS = (
 )
 RECIPIENT_KEYS = ("to", "monitors", "tags", "enabled", "system")
 
-PUSH_COMMON_KEYS = ("type", "enabled", "monitors", "tags", "system", "credentials")
+PUSH_COMMON_KEYS = (
+    "name", "type", "enabled", "monitors", "tags", "system", "credentials",
+)
 PUSH_TYPE_KEYS = {
     "discord": ("url",),
     "mattermost": ("url",),
@@ -71,7 +73,7 @@ PUSH_TYPE_KEYS = {
     "callmebot": ("channel", "phone", "api_key"),
 }
 # The settings of a push alert that carry a token, a key, or a password. They are
-# written in credentials.ini, never in alerts.yaml: the alert names a credential
+# written in credentials.d, never in alerts.yaml: the alert names a credential
 # with `credentials`, and the credential's settings are added to the alert.
 PUSH_SECRET_KEYS = {
     "discord": ("url",),
@@ -101,8 +103,8 @@ _RENAMED = {
     "interval_minutes": "'check_interval_minutes'",
     "apikey": "'api_key'",
     "webhooks": "'push_alerts'",
-    "smtp_user": "'username' in a credential in credentials.ini",
-    "smtp_password": "'password' in a credential in credentials.ini",
+    "smtp_user": "'username' in a credential in credentials.d",
+    "smtp_password": "'password' in a credential in credentials.d",
 }
 
 # Where each setting name is valid, to tell someone whose setting is in the

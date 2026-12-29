@@ -17,11 +17,19 @@ from fastapi import FastAPI
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from src import api_docs, db, db_support
-from src.alerts import dispatch_alerts
+from src import api_docs, db, db_support, warning_log
+from src.alerts import (
+    _safe_format,
+    _t,
+    dispatch_alerts,
+    email_topic,
+    push_topic,
+)
 from src.config import (
     DEFAULT_MONITOR_TIMEOUT,
     VERSION,
+    ConfigError,
+    forget_warnings,
     get_display_tz,
     load_config,
     set_startup_problem,
@@ -29,8 +37,9 @@ from src.config import (
 from src.dashboard import router as dashboard_router
 from src.maintenance import get_active_maintenance
 from src.monitors import MONITOR_TYPES
-from src.monitors.base import is_up
+from src.monitors.base import check_topic, checked_monitor, is_up
 from src.state import db_connection_settings
+from src.system_notice import notify_failing_alerts, send_system_notice
 
 logging.basicConfig(
     level=logging.INFO,
@@ -39,6 +48,9 @@ logging.basicConfig(
 # httpx logs every request URL at INFO. Push alert URLs carry tokens and webhook
 # secrets, so only its warnings and errors are written to the container logs.
 logging.getLogger("httpx").setLevel(logging.WARNING)
+# /api/warnings answers with a copy of the warnings and errors that src/ writes.
+warning_log.install()
+warning_log.recent.database_down = db.is_database_outage
 logger = logging.getLogger(__name__)
 
 # --------------------------------------------------------------------------------------
@@ -111,13 +123,64 @@ _removal_timers: dict[str, float] = {}
 # Maps monitor name -> list of active window names.
 _in_maintenance: dict[str, list[str]] = {}
 
+# The configuration the monitoring loop is using now. A retry sequence runs for
+# minutes, so it looks here to see whether its monitor is still checked.
+_current_config: dict | None = None
+
 
 # --------------------------------------------------------------------------------------
+def _not_checked_reason(name: str) -> str | None:
+    """Why a monitor is not checked at the moment, or None when it is."""
+    if _current_config is None:
+        return None
+    monitor = next((m for m in _current_config["monitors"] if m["name"] == name), None)
+    if monitor is None:
+        return "it was removed"
+    if not monitor.get("active", True):
+        return "it is inactive"
+    if get_active_maintenance(_current_config, name):
+        return "it is in maintenance"
+    return None
+
+
+# The monitors whose latest check task has recorded a check.
+_recorded: set[str] = set()
+# warning_log's mark when a row was last saved to the checks table.
+_saved_mark = 0
+
+
+# --------------------------------------------------------------------------------------
+def _note_saved() -> None:
+    """Note that the database took a row."""
+    global _saved_mark
+    _saved_mark = warning_log.recent.mark()
+
+
+# --------------------------------------------------------------------------------------
+def _note_saved_check(name: str) -> None:
+    """Note that a monitor's check was saved."""
+    _recorded.add(name)
+    _note_saved()
+
+
+# --------------------------------------------------------------------------------------
+def _end_task_warnings(name: str) -> None:
+    """Remove the warnings about a monitor's check tasks, if the task that just ended
+    recorded a check. One that was skipped proves nothing."""
+    if name in _recorded:
+        warning_log.recent.resolve(f"task:{name}", f"schedule:{name}")
+        # A check that needs no retries leaves nothing for a failed sequence to do.
+        if name not in _retrying:
+            warning_log.recent.resolve(f"retry:{name}")
+
+
 def _log_task_error_cb(t, _name=""):
     """Callback to log errors from monitor check tasks."""
     if not t.cancelled() and t.exception() is not None:
         logger.error("Monitor check task failed for '%s': %s",
-                     _name, t.exception())
+                     _name, t.exception(), extra={"topic": f"task:{_name}"})
+    elif not t.cancelled():
+        _end_task_warnings(_name)
 
 
 # --------------------------------------------------------------------------------------
@@ -153,7 +216,10 @@ def _build_kwargs(monitor_config: dict, config: dict) -> dict:
         label = monitor_config.get("credentials")
         if label:
             credential = config["credentials"][label]
-            kwargs["auth"] = (credential["username"], credential["password"])
+            if "username" in credential:
+                kwargs["auth"] = (credential["username"], credential["password"])
+        if monitor_config.get("name") in config.get("secret_urls", ()):
+            kwargs["secret_url"] = True
     elif monitor_type == "tcp":
         kwargs["host"] = monitor_config["host"]
         kwargs["port"] = monitor_config["port"]
@@ -185,7 +251,11 @@ async def _execute_check(monitor_config: dict, config: dict) -> tuple:
     state = await db.load_state(name, monitor_type)
     check_fn = MONITOR_TYPES[monitor_type]
     kwargs = _build_kwargs(monitor_config, config)
+    checked_monitor.set(name)
+    mark = warning_log.recent.mark()
     result = await check_fn(**kwargs)
+    # A check that didn't log an error this time has ended the one it logged before.
+    warning_log.recent.drop_stale(check_topic(), mark)
     return result, state.status, state
 
 
@@ -223,7 +293,7 @@ async def _record_check(
         if (
             result_is_up != is_up(old_status, expected_status)
             and old_status != "unknown"
-        ):
+        ) or (old_status == "unknown" and not result_is_up):
             state.last_change = now_iso
             logger.info(
                 "Monitor '%s' changed: %s → %s", name, old_status, result.status
@@ -254,6 +324,7 @@ async def _record_check(
             details=details,
             conn=conn,
         )
+    _note_saved_check(name)
 
     # Retention pruning is handled by the caller, which has full
     # config access to resolve per-monitor overrides.
@@ -293,6 +364,8 @@ async def _insert_maintenance_log(
     # including it would hold the write locks for a DELETE that may
     # touch many rows.
     await db.prune_old_checks(monitor_name, retention)
+    warning_log.recent.resolve(f"schedule:{monitor_name}")
+    _note_saved()
 
 
 # --------------------------------------------------------------------------------------
@@ -328,6 +401,8 @@ async def _insert_inactive_log(
         )
     # Pruning stays outside the transaction -- see _insert_maintenance_log.
     await db.prune_old_checks(monitor_name, retention)
+    warning_log.recent.resolve(f"schedule:{monitor_name}")
+    _note_saved()
 
 
 # --------------------------------------------------------------------------------------
@@ -403,6 +478,28 @@ async def _cleanup_removed_monitors(
 
 
 # --------------------------------------------------------------------------------------
+def _should_retry(
+    state_changed: bool, verify: bool, result_is_up: bool, retry_on_up: bool
+) -> bool:
+    """Whether a check starts a retry sequence. `verify` starts one without a state
+    change. Recovery skips the retries when retry_on_up is false."""
+    if verify:
+        return True
+    return state_changed and (retry_on_up or not result_is_up)
+
+
+# --------------------------------------------------------------------------------------
+async def _wait_for_turn(name: str, delay: float) -> bool:
+    """Wait out a check's stagger delay. False if the monitor is no longer checked."""
+    if delay > 0:
+        await asyncio.sleep(delay)
+        if _not_checked_reason(name):
+            _last_check_time.pop(name, None)  # due as soon as it is checked again
+            return False
+    return True
+
+
+# --------------------------------------------------------------------------------------
 async def run_check(
     monitor_config: dict,
     config: dict,
@@ -424,7 +521,9 @@ async def run_check(
            set last_change, and dispatch alerts.
         5. Each check (including retries) is recorded in the checks table.
            Retry rows are marked with details.verifying = true.
-        6. A monitor that stays down is alerted again each time a check
+        6. A monitor that has never been checked and is down at its first check
+           goes through steps 2 to 4 as if it had been up before.
+        7. A monitor that stays down is alerted again each time a check
            finds it still down and alert_cooldown_minutes have passed since
            its last alert.
 
@@ -438,10 +537,9 @@ async def run_check(
     The monitoring loop tracks active retry tasks in _retrying and
     skips regular checks for monitors that are retrying.
     """
-    if delay > 0:
-        await asyncio.sleep(delay)
-
     name = monitor_config["name"]
+    if not await _wait_for_turn(name, delay):
+        return
 
     result, old_status, state = await _execute_check(monitor_config, config)
     now = datetime.now(timezone.utc).isoformat()
@@ -459,20 +557,23 @@ async def run_check(
     expected_status = monitor_config.get("expected_status")
     result_is_up = is_up(result.status, expected_status)
 
+    # A monitor that has never been checked and is down at its first check has
+    # gone down, so it is confirmed and alerted like any other change to down. A
+    # first check that is up is not a change, because nothing was known before it.
+    first_check_down = old_status == "unknown" and not result_is_up
+
     # State change = health change (up→down or down→up), not a status
     # code change (200→201 is still up, not a state change)
     state_changed = (
         result_is_up != is_up(old_status, expected_status)
         and old_status != "unknown"
-    )
+    ) or first_check_down
 
-    # Determine if we should run a retry sequence for this state change
-    should_retry = (state_changed or force_verify) and alert_retries > 0
-    if should_retry and result_is_up and not retry_on_up and not force_verify:
-        # Recovery alerts skip retries when retry_on_up is false
-        should_retry = False
-
-    if should_retry:
+    # A first check that is up has nothing to verify, even after a maintenance window
+    verify = force_verify and not (old_status == "unknown" and result_is_up)
+    if alert_retries > 0 and _should_retry(
+        state_changed, verify, result_is_up, retry_on_up
+    ):
         # Record this check as a verification step (don't update
         # confirmed status yet). Set the dirty flag so the UI refreshes
         # to show the verifying check in the detail panel.
@@ -496,15 +597,22 @@ async def run_check(
             _run_retry_sequence(
                 monitor_config, config, old_status, result.status,
                 alert_retries, retry_interval,
+                old_is_up=True if first_check_down else None,
             )
         )
         _retrying[name] = task
+        # The check that starts a sequence has recorded its row.
+        warning_log.recent.resolve(f"task:{name}", f"schedule:{name}")
+        # Only what the sequence itself records counts for its warnings.
+        _recorded.discard(name)
 
         def _cleanup(t, _name=name):
             _retrying.pop(_name, None)
             if not t.cancelled() and t.exception() is not None:
                 logger.error("Retry sequence failed for '%s': %s",
-                             _name, t.exception())
+                             _name, t.exception(), extra={"topic": f"retry:{_name}"})
+            elif not t.cancelled() and _name in _recorded:
+                warning_log.recent.resolve(f"retry:{_name}")
 
         task.add_done_callback(_cleanup)
         return
@@ -532,7 +640,9 @@ async def run_check(
                 response_ms=result.response_ms,
             )
         except Exception as e:
-            logger.error("Alert dispatch failed for '%s': %s", name, e)
+            logger.error(
+                "Alert dispatch failed for '%s': %s", name, e,
+            )
     elif not result_is_up and old_status != "unknown":
         # Still down: repeat the down alert once the cooldown has passed
         # since the last alert. ("unknown" = never checked before, which is
@@ -551,7 +661,9 @@ async def run_check(
                 repeat_after=cooldown,
             )
         except Exception as e:
-            logger.error("Alert dispatch failed for '%s': %s", name, e)
+            logger.error(
+                "Alert dispatch failed for '%s': %s", name, e,
+            )
 
 
 # --------------------------------------------------------------------------------------
@@ -606,15 +718,16 @@ async def _dispatch_retry_confirmation_alert(
     # A retry sequence can run for several minutes. The alert channels are
     # taken from the configuration as it is now, so an alert that was
     # disabled, removed, or changed during the sequence is honored. If the
-    # configuration has an error, the one the sequence started with is used,
-    # as it is for the rest of monitoring.
+    # configuration has an error, the last one that loaded is used, which is
+    # what the rest of monitoring is running on.
     try:
         config = load_config(str(CONFIG_PATH))
     except Exception as e:
+        config = _current_config or config
         logger.warning(
-            "Failed to reload config before alerting for '%s', using the "
-            "config from the start of its retry sequence: %s",
-            name, e,
+            "Configuration error before alerting for '%s', so the alert uses the "
+            "last settings that loaded: %s",
+            name, e, extra={"topic": "reload"},
         )
     try:
         await dispatch_alerts(
@@ -625,7 +738,9 @@ async def _dispatch_retry_confirmation_alert(
             response_ms=result.response_ms,
         )
     except Exception as e:
-        logger.error("Alert dispatch failed for '%s': %s", name, e)
+        logger.error(
+            "Alert dispatch failed for '%s': %s", name, e,
+        )
 
 
 # --------------------------------------------------------------------------------------
@@ -636,8 +751,14 @@ async def _run_retry_sequence(
     expected_new_status: str,
     retries: int,
     retry_interval_minutes: int,
+    old_is_up: bool | None = None,
 ) -> None:
     """Run retry checks for a monitor that had a potential state change.
+
+    `old_is_up` says whether the monitor counted as up before the change. It is left
+    out to work that out from `old_status`. A monitor that has never been checked
+    has no status to work it out from, so the caller passes True and a retry that is
+    up ends the sequence as a false alarm.
 
     Runs up to `retries` additional checks, spaced `retry_interval_minutes`
     apart. If any check's health classification (is_up()) matches
@@ -647,6 +768,10 @@ async def _run_retry_sequence(
     If all retries confirm the same health classification as
     `expected_new_status`, the monitor's state is updated and alerts are
     dispatched.
+
+    The sequence ends without a change if the monitor enters a maintenance window,
+    is made inactive, or is removed, because it is not checked then. Its next regular
+    check finds the change again.
     """
     name = monitor_config["name"]
     retry_interval_sec = retry_interval_minutes * 60
@@ -654,6 +779,7 @@ async def _run_retry_sequence(
         "retention_days", config["global"]["retention_days"]
     )
     expected_status = monitor_config.get("expected_status")
+    was_up = old_is_up if old_is_up is not None else is_up(old_status, expected_status)
 
     if retries < 1:
         return
@@ -661,6 +787,13 @@ async def _run_retry_sequence(
     result = None
     for attempt in range(1, retries + 1):
         await asyncio.sleep(retry_interval_sec)
+        reason = _not_checked_reason(name)
+        if reason:
+            logger.info(
+                "Monitor '%s' retry sequence stopped before retry %d/%d, because %s",
+                name, attempt, retries, reason,
+            )
+            return
 
         result, _old_status, state = await _execute_check(monitor_config, config)
         now = datetime.now(timezone.utc).isoformat()
@@ -668,12 +801,13 @@ async def _run_retry_sequence(
 
         # False alarm: health state didn't actually change
         # (e.g. "200" → "200", or "down" → "timeout" — both still down)
-        if result_is_up == is_up(old_status, expected_status):
+        if result_is_up == was_up:
             # False alarm — monitor returned to its previous status
             logger.info(
                 "Monitor '%s' retry %d/%d returned old status (%s), "
                 "aborting retry sequence",
-                name, attempt, retries, old_status,
+                name, attempt, retries,
+                old_status if old_is_up is None else "up",
             )
             # Record this check as a verification step, atomically
             async with db.transaction() as conn:
@@ -690,6 +824,7 @@ async def _run_retry_sequence(
                     details={"verifying": True, "aborted": True},
                     conn=conn,
                 )
+            _note_saved_check(name)
             await db.prune_old_checks(name, retention)
             _last_check_time[name] = asyncio.get_event_loop().time()
             return
@@ -710,6 +845,7 @@ async def _run_retry_sequence(
                 details=check_details,
                 conn=conn,
             )
+        _note_saved_check(name)
         await db.prune_old_checks(name, retention)
         _last_check_time[name] = asyncio.get_event_loop().time()
 
@@ -809,6 +945,7 @@ def _schedule_check_task(
     # default-argument idiom for binding the loop variable leaves the
     # lambda's own type uninferable, and partial states the binding
     # explicitly while keeping the same late-binding-safe behaviour.
+    _recorded.discard(name)
     task.add_done_callback(partial(_log_task_error_cb, _name=name))
     task.add_done_callback(partial(_discard_busy_cb, name=name))
 
@@ -833,6 +970,8 @@ async def _handle_maintenance_exit(
     logger.info(
         "Monitor '%s' exited maintenance: %s", name, ", ".join(exited_windows),
     )
+    if name in _retrying or name in _busy:
+        return True  # a check that began before the window is still running
     resume_mode = _find_maintenance_resume_mode(config, exited_windows)
     if resume_mode != "verify":
         return False
@@ -867,6 +1006,20 @@ async def _maybe_schedule_check(
     delay = (i / count) * stagger if count > 1 else 0
     _schedule_check_task(monitor, config, name, delay)
     _last_check_time[name] = now
+
+
+# The task that is sending notices about failing alerts, kept so that it isn't lost.
+_alert_notice_task: asyncio.Task | None = None
+
+
+# --------------------------------------------------------------------------------------
+def _start_alert_notices(config: dict) -> None:
+    """Tell the other alerts about any that are failing, without holding up the
+    monitoring loop. One round runs at a time."""
+    global _alert_notice_task
+    if _alert_notice_task is not None and not _alert_notice_task.done():
+        return
+    _alert_notice_task = asyncio.create_task(notify_failing_alerts(config))
 
 
 # --------------------------------------------------------------------------------------
@@ -908,6 +1061,141 @@ async def _process_monitor_scheduling_pass(
 
 
 # --------------------------------------------------------------------------------------
+# The configuration error that was last sent as a notice, so an error that lasts is
+# sent once and not every time the configuration is read. "unexpected" stands for an
+# error whose text is not shown. None means the last read loaded without an error.
+_config_error_noticed: str | None = None
+
+# The most of an error message that a notice carries. Discord refuses a message over
+# 2000 characters, and the whole error is on the dashboard and in the logs.
+_NOTICE_ERROR_LENGTH = 1000
+
+
+async def _notice_config_reload(config: dict, error: Exception | None) -> None:
+    """Send a system notice when the configuration stops loading, and another when
+    it loads again.
+
+    `config` is the configuration that last loaded, which is what monitoring keeps
+    using and what holds the channels the notice goes through. `error` is why the
+    new read failed, or None when it worked. Each distinct error is sent once. The
+    text of an error that is not a ConfigError is left out, because only a
+    ConfigError is written for the person who reads it.
+
+    Nothing in here may stop monitoring, so a failure is logged and ignored.
+    """
+    global _config_error_noticed
+    try:
+        t = _t(config)
+        if error is None:
+            if _config_error_noticed is None:
+                return
+            _config_error_noticed = None
+            title = t.gettext("The configuration is valid again")
+            body = t.gettext(
+                "The configuration loads without errors again, and Uptime Herald "
+                "is using it."
+            )
+        else:
+            text = str(error) if isinstance(error, ConfigError) else None
+            if (text or "unexpected") == _config_error_noticed:
+                return
+            _config_error_noticed = text or "unexpected"
+            title = t.gettext("The configuration has an error")
+            if text and len(text) > _NOTICE_ERROR_LENGTH:
+                text = f"{text[:_NOTICE_ERROR_LENGTH]}…"
+            detail = text or t.gettext(
+                "An unexpected error stopped the configuration from loading. The "
+                "container logs say what it was."
+            )
+            body = _safe_format(
+                t.gettext(
+                    "{detail}\nUptime Herald keeps using the configuration that "
+                    "last loaded. It reads the files again every minute, so the "
+                    "error clears within a minute of the fix."
+                ),
+                detail=detail,
+            )
+        sent = await send_system_notice(config, title, body)
+    except Exception as e:
+        logger.error(
+            "The configuration notice could not be sent: %s", e,
+        )
+        return
+    logger.info("Configuration notice %r sent to %d channel(s)", title, sent)
+
+
+# --------------------------------------------------------------------------------------
+def _resolve_warnings(old: dict, new: dict) -> None:
+    """Remove the /api/warnings entries that a configuration which loaded has ended."""
+    recent = warning_log.recent
+    recent.resolve("reload", "loop")
+    if new != old:
+        # Logged again by whatever finds the problem, if it is still there.
+        recent.keep("reread:", set())
+    alerts = new.get("alerts") or {}
+    recent.keep("push:", {
+        push_topic(c) for c in alerts.get("push_alerts") or []
+        if c.get("enabled", True)
+    })
+    recent.keep("email:", {
+        email_topic(r) for r in (alerts.get("email") or {}).get("recipients") or []
+        if r.get("enabled", True)
+    })
+    active = [m for m in new.get("monitors", []) if m.get("active", True)]
+    # A scheduling error can come from an inactive monitor too.
+    recent.keep("schedule:", {f"schedule:{m['name']}" for m in new.get("monitors", [])})
+    for prefix in ("task:", "retry:", "check:"):
+        recent.keep(prefix, {f"{prefix}{m['name']}" for m in active})
+    topics = set(new.get("warning_topics", []))
+    recent.keep("config:", topics)
+    forget_warnings(topics)
+    if new.get("monitors"):
+        recent.resolve("nomonitors")
+
+
+# --------------------------------------------------------------------------------------
+async def _reload_config(config: dict, when: str = " while running") -> dict | None:
+    """Read the configuration again for the monitoring loop.
+
+    Returns the new configuration, or None when it does not load, in which case the
+    caller keeps using `config`. Either way the notice is sent if the state changed
+    (see _notice_config_reload). `when` is added to the log line, such as " while
+    idle".
+    """
+    try:
+        new_config = load_config(str(CONFIG_PATH))
+    except Exception as e:
+        logger.warning(
+            "Configuration error%s, so the last settings that loaded are still in "
+            "use: %s", when, e, extra={"topic": "reload"}
+        )
+        await _notice_config_reload(config, e)
+        return None
+    # Before the notice, so that a notice that fails is not removed with the old ones.
+    _resolve_warnings(config, new_config)
+    await _notice_config_reload(new_config, None)
+    return new_config
+
+
+# --------------------------------------------------------------------------------------
+async def _first_config() -> dict:
+    """The configuration the monitoring loop starts with. While it has an error, the
+    files are read again every 60 seconds, so fixing them is enough."""
+    while True:
+        try:
+            config = load_config(str(CONFIG_PATH))
+            warning_log.recent.resolve("reload")
+            return config
+        except ConfigError as e:
+            logger.error(
+                "Configuration error: %s. Monitoring is not running. The files are "
+                "read again every 60 seconds.", str(e).rstrip("."),
+                extra={"topic": "reload"},
+            )
+        await asyncio.sleep(60)
+
+
+# --------------------------------------------------------------------------------------
 async def monitoring_loop() -> None:
     """Main monitoring loop — runs checks on configured intervals.
 
@@ -915,7 +1203,8 @@ async def monitoring_loop() -> None:
     their retries complete. The next regular check after retries is
     scheduled from the time the retry task finishes.
     """
-    config = load_config(str(CONFIG_PATH))
+    global _current_config
+    config = _current_config = await _first_config()
     monitors = config.get("monitors", [])
 
     # Idle rather than return, but keep re-reading config, so a monitor added
@@ -924,16 +1213,17 @@ async def monitoring_loop() -> None:
     while not monitors:
         logger.warning(
             "No monitors configured. Monitoring loop idle, re-checking "
-            "config in 60s."
+            "config in 60s.", extra={"topic": "nomonitors"}
         )
         await asyncio.sleep(60)
-        try:
-            config = load_config(str(CONFIG_PATH))
+        await _end_database_warning(checking=False)
+        new_config = await _reload_config(config, " while idle")
+        if new_config is not None:
+            config = _current_config = new_config
             monitors = config.get("monitors", [])
-        except Exception as e:
-            logger.warning("Failed to reload config while idle: %s", e)
 
     logger.info("Starting monitoring loop with %d monitors", len(monitors))
+    last_reload = asyncio.get_event_loop().time()
 
     while True:
         now = asyncio.get_event_loop().time()
@@ -956,20 +1246,71 @@ async def monitoring_loop() -> None:
             except Exception as e:
                 logger.error(
                     "Scheduling error for monitor '%s', skipping this pass: %s",
-                    name, e,
+                    name, e, extra={"topic": f"schedule:{name}"},
                 )
 
         await asyncio.sleep(10)
+        _start_alert_notices(config)
+        await _end_database_warning(
+            checking=any(m.get("active", True) for m in monitors)
+        )
 
-        # Re-read config every ~60s
-        if int(now) % 60 < 10:
-            try:
-                config = load_config(str(CONFIG_PATH))
+        # Re-read config about once a minute. A pass is a little over 10 seconds, so
+        # this is due after the fifth, and a change is picked up within a minute.
+        now = asyncio.get_event_loop().time()
+        if now - last_reload >= 50:
+            last_reload = now
+            new_config = await _reload_config(config)
+            if new_config is not None:
+                config = _current_config = new_config
                 monitors = config.get("monitors", [])
-                await _cleanup_removed_monitors(config)
-            except Exception as e:
-                logger.warning("Failed to reload config: %s", e)
+                try:
+                    await _cleanup_removed_monitors(config)
+                except Exception as e:
+                    logger.warning(
+                        "Failed to clean up removed monitors: %s", e,
+                        extra={"topic": "cleanup"},
+                    )
+                else:
+                    warning_log.recent.resolve("cleanup")
 
+
+# How long there must be no new database error before the warning about it ends.
+_DATABASE_QUIET_SECONDS = 60
+# When the database warning was last looked at, and warning_log's mark at that time.
+_database_seen: tuple[float, int] | None = None
+
+
+# --------------------------------------------------------------------------------------
+async def _end_database_warning(checking: bool) -> None:
+    """Remove the warning that the database can't be reached or won't accept changes,
+    once it has given no new error for a minute. While there are monitors to check, a
+    row must also have been saved since the last error, because a database that is
+    read-only or full still answers. `checking` says whether there are any.
+
+    With long check intervals a server at its connection limit can be quiet and save
+    a check between failures, and the warning comes back with the next one."""
+    global _database_seen
+    if not warning_log.recent.has(warning_log.DATABASE_TOPIC):
+        _database_seen = None
+        return
+    now = asyncio.get_running_loop().time()
+    if _database_seen is None:
+        _database_seen = (now, warning_log.recent.mark())
+        return
+    seen, mark = _database_seen
+    if now - seen < _DATABASE_QUIET_SECONDS:
+        return
+    _database_seen = (now, warning_log.recent.mark())
+    try:
+        # The monitoring loop waits for this, so it can't be left to hang.
+        async with asyncio.timeout(5):
+            await db.get_all_monitor_names()
+    except Exception:
+        return  # Still out of reach, so the warning stays.
+    if checking:
+        mark = min(mark, _saved_mark)
+    warning_log.recent.drop_stale(warning_log.DATABASE_TOPIC, mark)
 
 # --------------------------------------------------------------------------------------
 async def _monitoring_loop_supervisor() -> None:
@@ -991,11 +1332,12 @@ async def _monitoring_loop_supervisor() -> None:
             # happen, but don't spin hot if it does.
             logger.critical(
                 "monitoring_loop() returned unexpectedly, restarting in %ds",
-                backoff,
+                backoff, extra={"topic": "loop"},
             )
         except Exception:
             logger.critical(
                 "monitoring_loop() crashed, restarting in %ds", backoff,
+                extra={"topic": "loop"},
                 exc_info=True,
             )
         await asyncio.sleep(backoff)
@@ -1017,10 +1359,12 @@ def _supervisor_exited_cb(t: asyncio.Task) -> None:
     if exc is not None:
         logger.critical(
             "Monitoring supervisor task itself exited: %s", exc, exc_info=exc,
+            extra={"topic": "supervisor"},
         )
     else:
         logger.critical(
-            "Monitoring supervisor task itself returned unexpectedly"
+            "Monitoring supervisor task itself returned unexpectedly",
+            extra={"topic": "supervisor"},
         )
 
 
@@ -1045,11 +1389,22 @@ async def _db_support_notice_loop() -> None:
             config = load_config(str(CONFIG_PATH))
             tz = get_display_tz(config)
             await db_support.check_and_notify(config)
+            warning_log.recent.resolve("dbsupport-check")
         except asyncio.CancelledError:
             raise
+        except ConfigError as e:
+            # Listed already, by whatever loads the configuration for monitoring.
+            ok = False
+            logger.warning(
+                "Database end-of-support check failed: %s", e,
+                extra={"unlisted": True},
+            )
         except Exception as e:
             ok = False
-            logger.warning("Database end-of-support check failed: %s", e)
+            logger.warning(
+                "Database end-of-support check failed: %s", e,
+                extra={"topic": "dbsupport-check"},
+            )
         await asyncio.sleep(db_support.seconds_until_next_check(tz, ok))
 
 
@@ -1086,6 +1441,7 @@ async def startup():
         logger.error(
             "Configuration error: %s. Monitoring is not running. After the "
             "settings are fixed, recreate the container.", message,
+            extra={"topic": "startup"},
         )
         return
     # A missing or invalid database setting keeps the web server running, with
@@ -1099,6 +1455,7 @@ async def startup():
         logger.error(
             "Configuration error: %s. Monitoring is not running. After the "
             "settings are fixed, recreate the container.", str(e).rstrip("."),
+            extra={"topic": "startup"},
         )
         return
     set_startup_problem(None)

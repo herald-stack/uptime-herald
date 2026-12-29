@@ -6,10 +6,13 @@ test_alerts.py - Tests for src/alerts.py.
 """
 
 import asyncio
+import email.header
+import json
 import logging
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 
 from src import alerts as alerts_module
@@ -1684,3 +1687,319 @@ async def test_every_push_alert_type_keeps_its_secrets_out_of_the_logs(caplog, n
         for secret in secrets:
             assert secret not in caplog.text, f"{secret} was logged ({outcome})"
 
+
+
+# ======================================================================================
+# What the alert messages are made of: a monitor name and an error text can hold
+# anything, so each channel gets them in a form it cannot misread.
+# ======================================================================================
+_EN = {"global": {"language": "en"}}
+_BREAKOUT = "boom ``` @everyone [click](http://evil.example)"
+
+
+async def _sent_through_real_httpx(channel, monitor_name, error):
+    """Send one alert through httpx's real request building, with a stand-in
+    server, and return the request that would have gone out."""
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, text="ok")
+
+    real_client = httpx.AsyncClient
+
+    def client(*args, **kwargs):
+        return real_client(transport=httpx.MockTransport(handler))
+
+    with patch("src.alerts.httpx.AsyncClient", client):
+        ok = await send_push_alert(channel, monitor_name, "down", error, 5.0, _EN)
+    return ok, seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel_type", ["discord", "mattermost", "slack", "telegram"])
+async def test_chat_alert_error_cannot_close_the_code_fence(channel_type):
+    """A backtick in the error text would end the code fence, so the rest of
+    the text would be shown as ordinary message text with links and mentions
+    active. The fence is opened and closed exactly once."""
+    channel = {"type": channel_type, "url": "https://chat.example.lan/hook",
+               "bot_token": "1:abc", "chat_id": "2"}
+    ok, seen = await _sent_through_real_httpx(channel, "web", _BREAKOUT)
+    assert ok is True
+    body = json.loads(seen[0].content)
+    text = body.get("content") or body["text"]
+    assert text.count("```") == 2
+    assert "boom ''' @everyone" in text
+
+
+@pytest.mark.asyncio
+async def test_discord_alert_switches_off_every_ping():
+    """The message carries allowed_mentions with nothing allowed, so no text in
+    it can notify a person, a role, or the whole channel."""
+    ok, seen = await _sent_through_real_httpx(
+        {"type": "discord", "url": "https://discord.example/hook"},
+        "@everyone <@&123456>", "down",
+    )
+    assert ok is True
+    assert json.loads(seen[0].content)["allowed_mentions"] == {"parse": []}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel_type", ["mattermost", "slack", "generic"])
+async def test_other_webhook_alerts_have_no_discord_field(channel_type):
+    ok, seen = await _sent_through_real_httpx(
+        {"type": channel_type, "url": "https://chat.example.lan/hook"}, "web", "x",
+    )
+    assert ok is True
+    assert "allowed_mentions" not in json.loads(seen[0].content)
+
+
+@pytest.mark.parametrize(
+    "name, expected",
+    [
+        ("plain", "*plain*"),
+        ("my_site", "*my*\\_*site*"),
+        ("a*b*c", "*a*\\**b*\\**c*"),
+        ("x[y", "*x*\\[*y*"),
+        ("_", "\\_"),
+        ("a`b", "*a*\\`*b*"),
+        ("a\\b", "*a\u29f5b*"),
+        ("café_x", "*café*\\_*x*"),
+        ("My Site", "*My Site*"),
+        ("a _ b", "*a* \\_ *b*"),
+        ("_ _", "\\_ \\_"),
+        ("a_ b", "*a*\\_ *b*"),
+        ("a _b", "*a* \\_*b*"),
+    ],
+)
+def test_telegram_bold_escapes_what_starts_formatting(name, expected):
+    """Telegram refuses a whole message it cannot parse, so one underscore in
+    a name would lose the alert. Escaping is not allowed inside bold, so the
+    bold is closed and opened again around each escaped character."""
+    assert alerts_module._telegram_bold(name) == expected
+
+
+@pytest.mark.asyncio
+async def test_telegram_alert_escapes_the_name_and_the_error():
+    ok, seen = await _sent_through_real_httpx(
+        {"type": "telegram", "bot_token": "1:abc", "chat_id": "2"},
+        "my_site", "path C:\\x ``` end",
+    )
+    assert ok is True
+    text = json.loads(seen[0].content)["text"]
+    assert text.startswith("🔴 *my*\\_*site* *is DOWN*")
+    assert "C:\\x ''' end" in text
+    assert "C:\\\\x" not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["café", "web 😀", "a\u202eb", "日本語"])
+async def test_ntfy_alert_with_non_ascii_name_is_sent(name):
+    """An HTTP header can only carry ASCII. Sent as it was, the request failed
+    inside httpx and the alert never left. The title is RFC 2047 encoded, which
+    ntfy decodes."""
+    ok, seen = await _sent_through_real_httpx(
+        {"type": "ntfy", "url": "https://ntfy.example.lan/t"}, name, "boom",
+    )
+    assert ok is True
+    title = seen[0].headers["title"]
+    assert title.startswith("=?UTF-8?B?") and title.endswith("?=")
+    decoded = email.header.decode_header(title)[0]
+    assert decoded[0].decode("utf-8") == f"{name} is DOWN"
+
+
+@pytest.mark.asyncio
+async def test_ntfy_alert_with_ascii_name_keeps_a_plain_title():
+    ok, seen = await _sent_through_real_httpx(
+        {"type": "ntfy", "url": "https://ntfy.example.lan/t"}, "web", "boom",
+    )
+    assert ok is True
+    assert seen[0].headers["title"] == "web is DOWN"
+
+
+@pytest.mark.asyncio
+async def test_email_alert_keeps_hostile_text_out_of_the_headers():
+    """A name or error with a header line in it stays in the subject or body.
+    The message has no header it did not set itself."""
+    sent = []
+
+    async def fake_send(message, **kwargs):
+        sent.append(message)
+
+    config = {
+        "global": {"language": "en"},
+        "alerts": {"email": {
+            "from": "a@example.com", "from_name": "UH", "smtp_host": "smtp.example.lan",
+            "smtp_port": 25, "to": ["b@example.com"], "subject_prefix": "[UH]",
+        }},
+    }
+    with patch("src.alerts.aiosmtplib.send", fake_send):
+        await send_email_alert(
+            config, "web\u202e @here", "down", "err\nBcc: evil@example.com", 5.0,
+        )
+    message = sent[0]
+    assert sorted(message.keys()) == [
+        "Content-Transfer-Encoding", "Content-Type", "From", "MIME-Version",
+        "Subject", "To",
+    ]
+    assert message["Bcc"] is None
+
+
+def test_system_notice_to_discord_switches_off_every_ping():
+    """A notice names things from the configuration (a credential file name,
+    for one), so its text could hold a mention like any alert."""
+    from src.system_notice import _build_push_request
+
+    _, _, kwargs = _build_push_request(
+        {"type": "discord", "url": "https://discord.example/hook"},
+        "The configuration has an error", "credentials.d/@everyone.ini is not valid",
+    )
+    assert kwargs["json"]["allowed_mentions"] == {"parse": []}
+
+
+def test_system_notice_to_ntfy_encodes_a_non_ascii_title():
+    from src.system_notice import _build_push_request
+
+    request = httpx.Request(
+        "POST", "https://ntfy.example.lan/t",
+        headers=_build_push_request(
+            {"type": "ntfy", "url": "https://ntfy.example.lan/t"}, "Étude ok", "body",
+        )[2]["headers"],
+        content=b"x",
+    )
+    assert email.header.decode_header(request.headers["title"])[0][0].decode() == "Étude ok"
+
+
+def test_header_text_encodes_a_line_break_too():
+    """A line break in a header would be a second header, or an error."""
+    encoded = alerts_module.header_text("web\r\nX-Evil: 1")
+    assert "\n" not in encoded and encoded.startswith("=?UTF-8?B?")
+
+
+# --- Slack reads <...> and & as control characters -----------------------------------
+
+
+@pytest.mark.asyncio
+async def test_slack_alert_writes_control_characters_as_entities():
+    """Slack turns `<!channel>`, `<@U123>`, and `<https://x|y>` in message text into
+    a mention or a link, even inside a code box, and reads `&` as an entity."""
+    ok, seen = await _sent_through_real_httpx(
+        {"type": "slack", "url": "https://hooks.example.test/services/T/B/x"},
+        "a<b & c", "<!channel> <@U123> <https://evil.example|click> & done",
+    )
+    assert ok is True
+    text = json.loads(seen[0].content)["text"]
+    assert "<" not in text and ">" not in text
+    assert text.startswith("🔴 *a&lt;b &amp; c* *is DOWN*")
+    assert "&lt;!channel&gt; &lt;@U123&gt; &lt;https://evil.example|click&gt; &amp; done" in text
+
+
+@pytest.mark.parametrize("channel_type", ["discord", "mattermost", "rocketchat"])
+@pytest.mark.asyncio
+async def test_other_text_webhooks_keep_angle_brackets_as_written(channel_type):
+    ok, seen = await _sent_through_real_httpx(
+        {"type": channel_type, "url": "https://hooks.example.test/x-hook"},
+        "a<b", "<!channel> & done",
+    )
+    assert ok is True
+    key = "content" if channel_type == "discord" else "text"
+    text = json.loads(seen[0].content)[key]
+    assert "<!channel> & done" in text and "&amp;" not in text
+
+
+def test_system_notice_to_slack_writes_control_characters_as_entities():
+    from src.system_notice import _build_push_request
+
+    _, _, kwargs = _build_push_request(
+        {"type": "slack", "url": "https://hooks.example.test/services/T/B/x"},
+        "The configuration has an error", "credentials.d/<!channel>.ini & more",
+    )
+    assert kwargs["json"]["text"] == (
+        "*The configuration has an error*\ncredentials.d/&lt;!channel&gt;.ini &amp; more"
+    )
+
+
+@pytest.mark.parametrize("name", [
+    "Uptime Herald", "Acme, Inc.", "Ops (night)", "a <b>", "me@example.org",
+    'The "Herald"', "Größe, Ltd",
+])
+@pytest.mark.asyncio
+async def test_from_name_never_changes_the_sender_address(name):
+    from src.system_notice import _send_email
+
+    sent = []
+
+    async def fake_send(message, **kwargs):
+        sent.append(message)
+
+    email_cfg = {
+        "from": "herald@example.com", "from_name": name, "to": ["b@example.com"],
+        "smtp_host": "smtp.example.lan", "smtp_port": 25,
+    }
+    config = {"global": {"language": "en"}, "alerts": {"email": email_cfg}}
+    with patch("src.alerts.aiosmtplib.send", fake_send):
+        await send_email_alert(config, "web", "down", "err", 5.0)
+        await _send_email(email_cfg, "[Notice]", "Title", "Body")
+
+    assert len(sent) == 2
+    for message in sent:
+        (address,) = message["From"].addresses
+        assert (address.display_name, address.addr_spec) == (name, "herald@example.com")
+
+
+@pytest.mark.asyncio
+async def test_system_notice_is_sent_to_every_channel_at_the_same_time(monkeypatch):
+    """The monitoring loop waits for a notice, so slow channels must not add up."""
+    import asyncio
+
+    from src import system_notice
+
+    both = asyncio.Barrier(2)
+
+    async def fake_push(channel, title, body):
+        await asyncio.wait_for(both.wait(), timeout=2)
+        return True
+
+    monkeypatch.setattr(system_notice, "_send_push", fake_push)
+    config = {"global": {"language": "en"}, "alerts": {"push_alerts": [
+        {"name": "a", "type": "discord"}, {"name": "b", "type": "slack"},
+    ]}}
+    assert await system_notice.send_system_notice(config, "Title", "Body") == 2
+
+
+@pytest.mark.asyncio
+async def test_a_push_alert_ends_when_the_answer_never_does(monkeypatch, caplog):
+    """An answer that keeps arriving never reaches the timeout of the request. The
+    alert has to end anyway, because the monitor is not checked while it is sent."""
+    import asyncio
+
+    from src import system_notice
+
+    class Endless(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            while True:
+                await asyncio.sleep(0.01)
+                yield b"x"
+
+    real_client = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, stream=Endless()))
+    monkeypatch.setattr(
+        httpx, "AsyncClient",
+        lambda **kwargs: real_client(transport=transport, **kwargs),
+    )
+    monkeypatch.setattr(alerts_module, "PUSH_LIMIT_SECONDS", 0.1)
+    channel = {
+        "name": "Team", "type": "generic", "url": "https://hooks.example.com/x",
+        "monitors": "all",
+    }
+    config = {"global": {"language": "en"}, "alerts": {"push_alerts": [channel]}}
+
+    accepted = await asyncio.wait_for(alerts_module._dispatch_push_alert_channel(
+        channel, config, "web", "down", "err", 5.0, set(),
+    ), timeout=5)
+    sent = await asyncio.wait_for(
+        system_notice.send_system_notice(config, "Title", "Body"), timeout=5,
+    )
+
+    assert accepted is False and sent == 0
+    assert caplog.text.count("no complete answer within 0.1 seconds") == 2

@@ -10,7 +10,7 @@ import logging
 import re
 import time
 
-from src.monitors.base import CheckResult, elapsed_ms
+from src.monitors.base import CheckResult, check_topic, elapsed_ms
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +84,10 @@ async def check_ping(
             error="Ping command timed out",
         )
     except Exception as e:
-        logger.warning("Ping check error for %s: %s", host, e)
+        logger.warning(
+            "Ping check error for %s: %s", host, e,
+            extra={"topic": check_topic()},
+        )
         return CheckResult(
             status="down",
             response_ms=elapsed_ms(start),

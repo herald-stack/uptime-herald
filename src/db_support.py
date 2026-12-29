@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 
-from src import db
+from src import db, warning_log
 from src.alerts import _safe_format, _t
 from src.config import get_display_tz
 from src.system_notice import send_system_notice
@@ -273,6 +273,7 @@ async def check_and_notify(config: dict, today: date | None = None) -> str | Non
                 "end-of-support dates for; no notices will be sent for it",
                 raw,
             )
+        warning_log.recent.resolve("dbsupport")
         return None
 
     lifecycle = load_lifecycle()
@@ -287,21 +288,26 @@ async def check_and_notify(config: dict, today: date | None = None) -> str | Non
                 "notices will be sent for it",
                 engine["label"], version.cycle,
             )
+        warning_log.recent.resolve("dbsupport")
         return None
 
     eol = date.fromisoformat(entry["eol"])
     due = due_threshold(eol, today)
     if due is None:
+        warning_log.recent.resolve("dbsupport")
         return None
     threshold_key, _when = due
     notice_key = f"db-eol:{version.engine}:{version.cycle}:{threshold_key}"
-    if await db.has_system_notice(notice_key):
-        return None
-
     title, body = build_message(version, engine["label"], eol, today, config)
     # Logged whether or not any channel is configured: a user with no
     # notification channel still gets this in the application log.
-    logger.warning("%s -- %s", title, body.replace("\n", " "))
+    # Logged on each daily check while it is due, so it stays on /api/warnings. The
+    # notice itself is sent once.
+    logger.warning(
+        "%s -- %s", title, body.replace("\n", " "), extra={"topic": "dbsupport"}
+    )
+    if await db.has_system_notice(notice_key):
+        return None
     sent = await send_system_notice(config, title, body)
     # Recorded even when nothing was delivered (no channels, or every send
     # failed): the schedule is thresholds, not retries, and re-trying

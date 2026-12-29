@@ -15,9 +15,10 @@ FakeDB.insert_check() would raise exactly like the real database does.
 """
 
 import asyncio
+import itertools
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -122,6 +123,13 @@ class _FakeLoop:
         return self._now
 
 
+def _loop_a_minute_apart():
+    """A get_event_loop() whose clock moves a minute each time it is read, so every
+    pass of the monitoring loop is due to read the configuration again."""
+    clock = itertools.count(0, 60)
+    return lambda: _FakeLoop(now=float(next(clock)))
+
+
 def _base_config(**global_overrides) -> dict:
     global_cfg = {
         "check_interval_minutes": 5,
@@ -152,10 +160,14 @@ def _reset_main_module_state():
     for d in (main._retrying, main._busy, main._last_check_time,
               main._removal_timers, main._in_maintenance):
         d.clear()
+    main._config_error_noticed = None
+    main._current_config = None
     yield
     for d in (main._retrying, main._busy, main._last_check_time,
               main._removal_timers, main._in_maintenance):
         d.clear()
+    main._config_error_noticed = None
+    main._current_config = None
     set_startup_problem(None)
 
 
@@ -379,22 +391,132 @@ async def test_run_check_repeat_alert_uses_the_monitors_own_cooldown(monkeypatch
     assert dispatch_mock.call_args.kwargs["repeat_after"] == 3600
 
 
-@pytest.mark.asyncio
-async def test_run_check_first_ever_check_down_sends_no_repeat_alert(monkeypatch):
-    """A monitor with no history (old_status 'unknown') has not been down
-    yet, so its first check being down is not a repeat of anything."""
+def _first_check_setup(monkeypatch, results):
+    """A monitor that has never been checked, a fake database, and a check that
+    answers with `results` in order. Returns the fake database and the dispatch mock."""
     fake = FakeDB()
     monkeypatch.setattr(main, "db", fake)
-    check_fn = AsyncMock(return_value=CheckResult(status="down", response_ms=10.0))
+    check_fn = AsyncMock(side_effect=results)
     monkeypatch.setattr(main, "MONITOR_TYPES", {"tcp": check_fn})
     dispatch_mock = AsyncMock()
     monkeypatch.setattr(main, "dispatch_alerts", dispatch_mock)
+    return fake, dispatch_mock
+
+
+@pytest.mark.asyncio
+async def test_run_check_first_check_down_is_confirmed_by_the_retries(monkeypatch):
+    """A monitor that is down at its first check goes through the retry checks like
+    any change to down. Nothing is alerted until they confirm it, and the alert is a
+    down alert, not a repeat."""
+    fake, dispatch_mock = _first_check_setup(monkeypatch, [
+        CheckResult(status="down", response_ms=10.0, error="refused"),  # first check
+        CheckResult(status="down", response_ms=10.0, error="refused"),  # retry 1
+        CheckResult(status="down", response_ms=10.0, error="refused"),  # retry 2
+    ])
 
     await main.run_check(
         {"name": "m1", "type": "tcp", "host": "h", "port": 80}, _base_config(),
     )
 
+    assert "m1" in main._retrying
     dispatch_mock.assert_not_called()
+    assert fake.monitors["m1"].status == "unknown"
+
+    await main._retrying["m1"]
+
+    assert fake.monitors["m1"].status == "down"
+    assert fake.monitors["m1"].last_change is not None
+    dispatch_mock.assert_called_once()
+    kwargs = dispatch_mock.call_args.kwargs
+    assert kwargs["new_status"] == "down"
+    assert "repeat_after" not in kwargs
+
+
+@pytest.mark.asyncio
+async def test_run_check_first_check_down_but_up_on_retry_sends_nothing(monkeypatch):
+    """A first check that fails once and then passes is a false alarm. No alert is
+    sent, and the monitor is still not known to be down."""
+    fake, dispatch_mock = _first_check_setup(monkeypatch, [
+        CheckResult(status="down", response_ms=10.0, error="refused"),
+        CheckResult(status="up", response_ms=10.0),
+    ])
+
+    await main.run_check(
+        {"name": "m1", "type": "tcp", "host": "h", "port": 80}, _base_config(),
+    )
+    await main._retrying["m1"]
+
+    dispatch_mock.assert_not_called()
+    assert fake.monitors["m1"].status == "unknown"
+    assert fake.checks[-1]["details"]["aborted"] is True
+
+
+@pytest.mark.asyncio
+async def test_run_check_first_check_down_without_retries_alerts_at_once(
+    monkeypatch,
+):
+    """With alert_retries 0 nothing confirms a change, so a monitor that is down at
+    its first check is alerted straight away, as a down alert."""
+    fake, dispatch_mock = _first_check_setup(monkeypatch, [
+        CheckResult(status="down", response_ms=10.0, error="refused"),
+    ])
+
+    await main.run_check(
+        {"name": "m1", "type": "tcp", "host": "h", "port": 80, "alert_retries": 0},
+        _base_config(),
+    )
+
+    assert "m1" not in main._retrying
+    assert fake.monitors["m1"].status == "down"
+    assert fake.monitors["m1"].last_change is not None
+    dispatch_mock.assert_called_once()
+    kwargs = dispatch_mock.call_args.kwargs
+    assert kwargs["new_status"] == "down"
+    assert "repeat_after" not in kwargs
+
+
+@pytest.mark.asyncio
+async def test_run_check_first_check_up_is_not_a_change(monkeypatch):
+    """A first check that is up changes nothing, so there is nothing to confirm or
+    to alert."""
+    fake, dispatch_mock = _first_check_setup(monkeypatch, [
+        CheckResult(status="up", response_ms=10.0),
+    ])
+
+    await main.run_check(
+        {"name": "m1", "type": "tcp", "host": "h", "port": 80}, _base_config(),
+    )
+
+    assert "m1" not in main._retrying
+    assert fake.monitors["m1"].status == "up"
+    assert fake.monitors["m1"].last_change is None
+    dispatch_mock.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_run_retry_sequence_old_is_up_overrides_the_old_status(monkeypatch):
+    """A status of 'unknown' counts as down, so without old_is_up a retry that is
+    down would look like a return to the old status and end the sequence."""
+    fake, dispatch_mock = _first_check_setup(monkeypatch, [
+        CheckResult(status="down", response_ms=5.0, error="refused"),
+    ])
+    monitor_config = {"name": "m1", "type": "tcp", "host": "h", "port": 80}
+
+    await main._run_retry_sequence(
+        monitor_config, _base_config(), old_status="unknown",
+        expected_new_status="down", retries=1, retry_interval_minutes=0,
+    )
+    dispatch_mock.assert_not_called()  # the old behavior this argument replaces
+
+    fake, dispatch_mock = _first_check_setup(monkeypatch, [
+        CheckResult(status="down", response_ms=5.0, error="refused"),
+    ])
+    await main._run_retry_sequence(
+        monitor_config, _base_config(), old_status="unknown",
+        expected_new_status="down", retries=1, retry_interval_minutes=0,
+        old_is_up=True,
+    )
+    dispatch_mock.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -939,9 +1061,10 @@ async def test_dispatch_retry_confirmation_alert_uses_current_config(monkeypatch
 
 @pytest.mark.asyncio
 async def test_dispatch_retry_confirmation_alert_config_error_uses_start(monkeypatch):
-    """If the configuration has an error when the sequence ends, the alert
-    uses the configuration the sequence started with."""
+    """If the configuration has an error when the sequence ends and there is no last
+    configuration that loaded, the alert uses the one the sequence started with."""
     started_with = _base_config()
+    monkeypatch.setattr(main, "_current_config", None)
 
     def broken(path):
         raise ValueError("bad config")
@@ -960,6 +1083,33 @@ async def test_dispatch_retry_confirmation_alert_config_error_uses_start(monkeyp
 
     dispatch_mock.assert_called_once()
     assert dispatch_mock.call_args.kwargs["config"] is started_with
+
+
+@pytest.mark.asyncio
+async def test_dispatch_retry_confirmation_alert_config_error_uses_last_loaded(
+    monkeypatch,
+):
+    """A change that monitoring loaded during the sequence still applies when a later
+    one has an error."""
+    loaded = _base_config()
+    monkeypatch.setattr(main, "_current_config", loaded)
+
+    def broken(path):
+        raise ValueError("bad config")
+
+    monkeypatch.setattr(main, "load_config", broken)
+    dispatch_mock = AsyncMock()
+    monkeypatch.setattr(main, "dispatch_alerts", dispatch_mock)
+
+    await main._dispatch_retry_confirmation_alert(
+        config=_base_config(),
+        name="m1",
+        state=MonitorState(name="m1", type="tcp"),
+        expected_new_status="down",
+        result=CheckResult(status="down", response_ms=5.0),
+    )
+
+    assert dispatch_mock.call_args.kwargs["config"] is loaded
 
 
 @pytest.mark.asyncio
@@ -1320,6 +1470,338 @@ async def test_monitoring_loop_idle_when_no_monitors_configured(monkeypatch):
         await main.monitoring_loop()
 
 
+# --- the notice for a configuration error ---------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_config_error_notice_is_sent_once_for_each_distinct_error(monkeypatch):
+    send = AsyncMock(return_value=1)
+    monkeypatch.setattr(main, "send_system_notice", send)
+    config = _base_config()
+
+    await main._notice_config_reload(config, ConfigError("credentials.d/x.ini is bad"))
+    await main._notice_config_reload(config, ConfigError("credentials.d/x.ini is bad"))
+    assert send.await_count == 1
+    _config, title, body = send.await_args.args
+    assert title == "The configuration has an error"
+    assert body.startswith("credentials.d/x.ini is bad\n")
+    assert "keeps using the configuration that last loaded" in body
+
+    await main._notice_config_reload(config, ConfigError("tags.yaml is bad"))
+    assert send.await_count == 2
+    assert send.await_args.args[2].startswith("tags.yaml is bad\n")
+
+
+@pytest.mark.asyncio
+async def test_config_error_notice_says_when_the_configuration_is_valid_again(
+    monkeypatch,
+):
+    send = AsyncMock(return_value=1)
+    monkeypatch.setattr(main, "send_system_notice", send)
+    config = _base_config()
+
+    await main._notice_config_reload(config, None)
+    assert send.await_count == 0  # nothing was wrong, so nothing is fixed
+
+    await main._notice_config_reload(config, ConfigError("bad"))
+    await main._notice_config_reload(config, None)
+    assert send.await_count == 2
+    assert send.await_args.args[1] == "The configuration is valid again"
+
+    await main._notice_config_reload(config, None)
+    assert send.await_count == 2  # said once
+
+    await main._notice_config_reload(config, ConfigError("bad"))
+    assert send.await_count == 3  # the same error after a fix is news again
+
+
+@pytest.mark.asyncio
+async def test_config_error_notice_leaves_out_the_text_of_an_unexpected_error(
+    monkeypatch,
+):
+    send = AsyncMock(return_value=1)
+    monkeypatch.setattr(main, "send_system_notice", send)
+
+    await main._notice_config_reload(
+        _base_config(), RuntimeError("password=hunter2 in the message"),
+    )
+    await main._notice_config_reload(_base_config(), ValueError("another secret"))
+
+    assert send.await_count == 1  # both are "unexpected", so the second is the same
+    body = send.await_args.args[2]
+    assert "hunter2" not in body and "secret" not in body
+    assert "unexpected error" in body
+
+
+@pytest.mark.asyncio
+async def test_config_error_notice_swallows_a_failure_to_send(monkeypatch, caplog):
+    monkeypatch.setattr(
+        main, "send_system_notice", AsyncMock(side_effect=RuntimeError("down")),
+    )
+
+    await main._notice_config_reload(_base_config(), ConfigError("bad"))
+
+    assert "could not be sent" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_config_error_notice_never_lets_an_exception_out(monkeypatch, caplog):
+    """The notice is sent from the monitoring loop, so a failure while building it,
+    and not only while sending it, must not stop monitoring."""
+    def broken(config):
+        raise RuntimeError("no translations")
+
+    monkeypatch.setattr(main, "_t", broken)
+
+    await main._notice_config_reload(_base_config(), ConfigError("bad"))
+    await main._notice_config_reload(_base_config(), None)
+
+    assert "could not be sent" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_config_error_notice_goes_to_the_system_channels_only(monkeypatch):
+    """Through the real send_system_notice, a channel with system: false is skipped."""
+    sent = []
+
+    async def fake_push(channel, title, body):
+        sent.append((channel["type"], title))
+        return True
+
+    from src import system_notice
+    monkeypatch.setattr(system_notice, "_send_push", fake_push)
+    config = _base_config()
+    config["alerts"]["push_alerts"] = [
+        {"type": "discord", "url": "https://x/1", "monitors": "all"},
+        {"type": "slack", "url": "https://x/2", "monitors": "all", "system": False},
+    ]
+
+    await main._notice_config_reload(config, ConfigError("bad"))
+
+    assert sent == [("discord", "The configuration has an error")]
+
+
+@pytest.mark.asyncio
+async def test_monitoring_loop_sends_a_notice_when_the_reload_fails_and_when_it_works(
+    monkeypatch,
+):
+    """The loop keeps the last configuration that loaded, sends the notice through
+    its channels, and says so again once the files load."""
+    good = _base_config()
+    good["monitors"] = [{"name": "m", "type": "http"}]
+    reads = iter([good, ConfigError("tags.yaml is bad"), good])
+    sleeps = iter([None, None])  # the third sleep stops the loop
+
+    def fake_load(path):
+        value = next(reads)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    async def fake_sleep(_seconds):
+        try:
+            next(sleeps)
+        except StopIteration:
+            raise asyncio.CancelledError()
+
+    passes = []
+
+    async def fake_pass(monitor, name, i, count, stagger, now, config):
+        passes.append(config is good)
+
+    send = AsyncMock(return_value=1)
+    monkeypatch.setattr(main, "send_system_notice", send)
+    monkeypatch.setattr(main, "_process_monitor_scheduling_pass", fake_pass)
+    monkeypatch.setattr(main, "_cleanup_removed_monitors", AsyncMock())
+    monkeypatch.setattr(main, "load_config", fake_load)
+    monkeypatch.setattr(main.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(main.asyncio, "get_event_loop", _loop_a_minute_apart())
+
+    with pytest.raises(asyncio.CancelledError):
+        await main.monitoring_loop()
+
+    assert [call.args[1] for call in send.await_args_list] == [
+        "The configuration has an error",
+        "The configuration is valid again",
+    ]
+    assert all(passes)  # every pass ran with a configuration that had loaded
+
+
+@pytest.mark.asyncio
+async def test_a_failing_cleanup_is_not_reported_as_a_configuration_error(
+    monkeypatch,
+):
+    good = _base_config()
+    good["monitors"] = [{"name": "m", "type": "http"}]
+    sleeps = iter([None])
+
+    async def fake_sleep(_seconds):
+        try:
+            next(sleeps)
+        except StopIteration:
+            raise asyncio.CancelledError()
+
+    async def fake_pass(*args):
+        return None
+
+    send = AsyncMock(return_value=1)
+    monkeypatch.setattr(main, "send_system_notice", send)
+    monkeypatch.setattr(main, "_process_monitor_scheduling_pass", fake_pass)
+    monkeypatch.setattr(
+        main, "_cleanup_removed_monitors",
+        AsyncMock(side_effect=RuntimeError("database is down")),
+    )
+    monkeypatch.setattr(main, "load_config", lambda path: good)
+    monkeypatch.setattr(main.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(main.asyncio, "get_event_loop", _loop_a_minute_apart())
+
+    with pytest.raises(asyncio.CancelledError):
+        await main.monitoring_loop()
+
+    send.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_long_configuration_error_is_cut_in_the_notice(monkeypatch):
+    """Discord refuses a message over 2000 characters, so the notice would be lost."""
+    send = AsyncMock(return_value=1)
+    monkeypatch.setattr(main, "send_system_notice", send)
+
+    await main._notice_config_reload(_base_config(), ConfigError("x" * 5000))
+
+    body = send.await_args.args[2]
+    assert len(body) < 1500
+    assert "x…\n" in body
+
+
+@pytest.mark.asyncio
+async def test_the_loop_reads_the_configuration_within_a_minute(monkeypatch):
+    """A pass takes a little over 10 seconds, whatever second of the minute it is."""
+    good = _base_config()
+    good["monitors"] = [{"name": "m", "type": "http"}]
+    clock = [59.95]
+    reads = []
+
+    def fake_load(path):
+        reads.append(clock[0])
+        return good
+
+    async def fake_sleep(seconds):
+        clock[0] += seconds + 0.05
+        if clock[0] > 400:
+            raise asyncio.CancelledError()
+
+    monkeypatch.setattr(
+        main, "_process_monitor_scheduling_pass", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(main, "_cleanup_removed_monitors", AsyncMock())
+    monkeypatch.setattr(main, "load_config", fake_load)
+    monkeypatch.setattr(main.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(
+        main.asyncio, "get_event_loop", lambda: _FakeLoop(now=clock[0])
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await main.monitoring_loop()
+
+    assert len(reads) > 4
+    assert all(b - a <= 60 for a, b in zip(reads, reads[1:]))
+
+
+# --- a monitor that stops being checked -----------------------------------------------
+
+
+_ALWAYS = {
+    "name": "Now", "monitors": ["m1"], "start_day": "2020-01-01",
+    "end_day": "2099-01-01", "start_time": "00:00", "end_time": "23:59",
+}
+
+
+@pytest.mark.parametrize("monitors, maintenance", [
+    ([], []),
+    ([{"name": "m1", "type": "tcp", "active": False}], []),
+    ([{"name": "m1", "type": "tcp"}], [_ALWAYS]),
+], ids=["removed", "inactive", "in maintenance"])
+@pytest.mark.asyncio
+async def test_a_retry_sequence_stops_when_its_monitor_is_not_checked(
+    monkeypatch, monitors, maintenance,
+):
+    fake = FakeDB()
+    monkeypatch.setattr(main, "db", fake)
+    check_fn = AsyncMock(return_value=CheckResult(status="down", response_ms=1.0))
+    monkeypatch.setattr(main, "MONITOR_TYPES", {"tcp": check_fn})
+    dispatch = AsyncMock()
+    monkeypatch.setattr(main, "dispatch_alerts", dispatch)
+    main._current_config = {
+        **_base_config(), "monitors": monitors, "maintenance": maintenance,
+    }
+
+    await main._run_retry_sequence(
+        {"name": "m1", "type": "tcp", "host": "h", "port": 80}, _base_config(),
+        "up", "down", retries=2, retry_interval_minutes=0,
+    )
+
+    check_fn.assert_not_awaited()
+    dispatch.assert_not_awaited()
+    assert "m1" not in fake.monitors  # a removed monitor's row is not written again
+
+
+@pytest.mark.asyncio
+async def test_a_staggered_check_does_not_run_inside_a_window(monkeypatch):
+    fake = FakeDB()
+    monkeypatch.setattr(main, "db", fake)
+    check_fn = AsyncMock(return_value=CheckResult(status="up", response_ms=1.0))
+    monkeypatch.setattr(main, "MONITOR_TYPES", {"tcp": check_fn})
+    monitor = {"name": "m1", "type": "tcp", "host": "h", "port": 80}
+    main._current_config = {
+        **_base_config(), "monitors": [monitor], "maintenance": [_ALWAYS],
+    }
+    main._last_check_time["m1"] = 1.0
+
+    await main.run_check(monitor, _base_config(), delay=0.001)
+
+    check_fn.assert_not_awaited()
+    assert "m1" not in main._last_check_time
+
+
+@pytest.mark.asyncio
+async def test_a_first_check_that_is_up_after_a_window_sends_no_recovery(monkeypatch):
+    fake = FakeDB()
+    monkeypatch.setattr(main, "db", fake)
+    check_fn = AsyncMock(return_value=CheckResult(status="up", response_ms=1.0))
+    monkeypatch.setattr(main, "MONITOR_TYPES", {"tcp": check_fn})
+    dispatch = AsyncMock()
+    monkeypatch.setattr(main, "dispatch_alerts", dispatch)
+
+    await main.run_check(
+        {"name": "m1", "type": "tcp", "host": "h", "port": 80}, _base_config(),
+        force_verify=True,
+    )
+
+    assert "m1" not in main._retrying
+    assert fake.monitors["m1"].status == "up"
+    dispatch.assert_not_awaited()
+
+
+@pytest.mark.parametrize("tracker", ["_retrying", "_busy"])
+@pytest.mark.asyncio
+async def test_leaving_a_window_does_not_start_a_second_check(monkeypatch, tracker):
+    running = object()
+    getattr(main, tracker)["m1"] = running
+    main._in_maintenance["m1"] = ["Weekly"]
+    schedule = MagicMock()
+    monkeypatch.setattr(main, "_schedule_check_task", schedule)
+
+    handled = await main._handle_maintenance_exit(
+        {"name": "m1", "type": "http"}, _base_config(), "m1",
+        i=0, count=1, stagger=30, now=1000.0,
+    )
+
+    assert handled is True
+    schedule.assert_not_called()
+    assert getattr(main, tracker)["m1"] is running
+
+
 @pytest.mark.asyncio
 async def test_scheduling_pass_routes_maintenance_exit_verify(monkeypatch):
     """A monitor tracked as in-maintenance whose active window list has
@@ -1626,6 +2108,12 @@ def test_lifespan_runs_via_testclient_context_manager(monkeypatch):
     protocol rather than by calling startup()/shutdown() directly."""
     from fastapi.testclient import TestClient
 
+    # Startup leaves the database alone unless all of its settings are there.
+    for name, value in {
+        "DB_HOST": "db", "DB_PORT": "3306", "DB_NAME": "uh",
+        "DB_USER": "uh", "DB_PASSWORD": "uh",
+    }.items():
+        monkeypatch.setenv(name, value)
     events = []
     monkeypatch.setattr(
         main.db, "init_pool", AsyncMock(side_effect=lambda: events.append("up")))
@@ -1708,3 +2196,28 @@ async def test_cleanup_keeps_state_for_monitors_still_in_config(monkeypatch):
     finally:
         main._last_check_time.pop("kept", None)
         main._removal_timers.clear()
+
+
+@pytest.mark.asyncio
+async def test_a_startup_configuration_error_is_retried_and_is_not_a_crash(
+    monkeypatch, caplog,
+):
+    answers = [ConfigError("bad file."), {"monitors": []}]
+    waits = []
+
+    def load(_path):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    async def sleep(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr(main, "load_config", load)
+    monkeypatch.setattr(main.asyncio, "sleep", sleep)
+
+    assert await main._first_config() == {"monitors": []}
+    assert waits == [60]
+    assert "Configuration error: bad file." in caplog.text
+    assert "crashed" not in caplog.text

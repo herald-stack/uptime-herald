@@ -12,7 +12,7 @@
         <div class="detail-header-left">
             <h2 class="detail-title">{{ monitor.name }} <span class="status-value status-{{ monitor.display_status }}">({{ monitor.display_status | upper }})</span></h2>
             {% if monitor.target %}
-            <div class="detail-url">{% if monitor.type == 'http' and monitor.target_is_safe_link %}<a href="{{ monitor.target }}" target="_blank" rel="noopener noreferrer" style="color: var(--link-color);">{{ monitor.target }}</a>{% else %}<span class="detail-label">{{ monitor.type }}:</span> {{ monitor.target }}{% endif %}</div>
+            <div class="detail-url">{% if monitor.type == 'http' and monitor.target_is_safe_link %}<a href="{{ monitor.target }}" target="_blank" rel="noopener noreferrer" style="color: var(--link-color);">{{ monitor.target }}</a>{% elif monitor.type == 'http' %}{{ monitor.target }}{% else %}<span class="detail-label">{{ monitor.type }}:</span> {{ monitor.target }}{% endif %}</div>
             {% endif %}
             {% if monitor.expected_status %}
             <div class="detail-expected-status"><span class="detail-label">{% trans %}Expected status:{% endtrans %}</span> {{ monitor.expected_status }}</div>
@@ -341,10 +341,17 @@
         ctx.stroke();
     }
 
+    // _root outlives this fragment, so an answer that arrives after another monitor
+    // was opened would be drawn into that monitor's graph and table. The elements
+    // this fragment started with are gone from the page by then.
+    const graphCanvas = byId('response-graph');
     fetch('/api/monitor/' + encodeURIComponent(monitorName) + '/response-times?hours=' + ({{ latency_graph_days }} * 24))
         .then(r => r.json())
-        .then(j => { lastGraphData = j.data || []; drawGraph(lastGraphData); })
-        .catch(() => drawGraph([]));
+        .then(j => {
+            lastGraphData = j.data || [];
+            if (graphCanvas.isConnected) drawGraph(lastGraphData);
+        })
+        .catch(() => { if (graphCanvas.isConnected) drawGraph([]); });
 
     // This whole fragment (script included) is re-injected and re-run by
     // refreshMonitorDetail() on every confirmed state change, so a plain
@@ -374,7 +381,7 @@
         fetch('/api/monitor/' + encodeURIComponent(monitorName) + '/checks?page=' + page + '&per_page=' + {{ checks_per_page }})
             .then(r => r.json())
             .then(data => {
-                renderChecks(data);
+                if (tbody.isConnected) renderChecks(data);
             })
             .catch(() => {
                 tbody.innerHTML = '<tr><td colspan="4" class="muted">' + T.failed_load + '</td></tr>';

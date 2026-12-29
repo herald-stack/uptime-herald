@@ -202,6 +202,20 @@ def test_kiosk_config_error_renders_banner():
     assert "Invalid YAML in monitors.yaml" in response.text
 
 
+def test_config_error_page_says_how_to_clear_a_startup_problem():
+    """A setting read when the container starts is not picked up on the next request."""
+    from src.config import load_config, set_startup_problem
+    set_startup_problem("Required database setting(s) not set: DB_PASSWORD.")
+    try:
+        with patch("src.dashboard.load_config", load_config):
+            response = client.get("/")
+    finally:
+        set_startup_problem(None)
+    assert response.status_code == 503
+    assert "recreate the container" in response.text
+    assert "no restart needed" not in response.text
+
+
 def test_config_error_banner_renders_on_a_genuinely_fresh_environment():
     """_render_config_error() must work on a genuinely fresh process.
 
@@ -1361,3 +1375,24 @@ def test_api_info_writes_a_postgresql_version_number_as_major_and_minor(monkeypa
 
     assert data["database"] == "postgresql"
     assert data["database_version"] == "18.7"
+
+
+@pytest.mark.parametrize("monitor", ["Secret", "Removed"])
+def test_api_all_checks_shows_only_the_host_of_a_secret_url(monitor):
+    url = "https://a.test/ping/x-token"
+    fake_result = {
+        "checks": [{
+            "time": "2026-08-11T00:00:00+00:00", "status": "failed", "monitor": monitor,
+            "error": f"could not reach {url}", "details": {"url": url},
+        }],
+        "total": 1, "page": 1, "per_page": 30, "total_pages": 1,
+    }
+    config = {"global": {}, "monitors": [{"name": "Secret"}], "secret_urls": {"Secret"}}
+    with patch("src.dashboard._load_config_or_503", return_value=config), patch(
+        "src.dashboard.db.get_all_checks_paginated", new_callable=AsyncMock,
+        return_value=fake_result,
+    ):
+        response = client.get("/api/checks")
+
+    assert response.status_code == 200
+    assert "x-token" not in response.text

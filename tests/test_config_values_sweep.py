@@ -56,11 +56,11 @@ _BASE_EMAIL = {
     "recipients": [{"to": ["a@b.com"], "monitors": "all"}],
 }
 _BASE_PUSH = {
-    "discord": {"type": "discord", "url": "https://discord.com/api/webhooks/1/a"},
-    "slack": {"type": "slack", "url": "https://hooks.slack.com/services/a/b/c"},
-    "generic": {"type": "generic", "url": "https://example.com/hook"},
-    "telegram": {"type": "telegram", "bot_token": "1:a", "chat_id": "1"},
-    "ntfy": {"type": "ntfy", "url": "https://ntfy.sh/t"},
+    "discord": {"name": "Alert 1", "type": "discord", "url": "https://discord.com/api/webhooks/1/a"},
+    "slack": {"name": "Alert 2", "type": "slack", "url": "https://hooks.slack.com/services/a/b/c"},
+    "generic": {"name": "Alert 3", "type": "generic", "url": "https://example.com/hook"},
+    "telegram": {"name": "Alert 4", "type": "telegram", "bot_token": "1:a", "chat_id": "1"},
+    "ntfy": {"name": "Alert 5", "type": "ntfy", "url": "https://ntfy.sh/t"},
     "callmebot": {
         "type": "callmebot", "channel": "whatsapp", "phone": "+15551234567",
         "api_key": "abc",
@@ -181,7 +181,7 @@ def test_push_alert_settings(tmp_path, kind):
     failures = _sweep(
         tmp_path,
         lambda k, v: _files(alerts={"push_alerts": [
-            {"monitors": "all", **_BASE_PUSH[kind], k: v},
+            {"name": "Alert", "monitors": "all", **_BASE_PUSH[kind], k: v},
         ]}),
         keys,
     )
@@ -232,7 +232,7 @@ def test_each_starting_monitor_is_valid(tmp_path, kind):
 
 @pytest.mark.parametrize("kind", sorted(_BASE_PUSH))
 def test_each_starting_push_alert_is_valid(tmp_path, kind):
-    _loads(tmp_path, _files(alerts={"push_alerts": [{"monitors": "all", **_BASE_PUSH[kind]}]}))
+    _loads(tmp_path, _files(alerts={"push_alerts": [{"name": "Alert", "monitors": "all", **_BASE_PUSH[kind]}]}))
 
 
 def test_the_starting_email_and_window_are_valid(tmp_path):

@@ -7,8 +7,8 @@ test_container_user.py - Tests that the container runs as the user ID set in .en
 The compose files take the user and group IDs from UPTIMEHERALD_UID and
 UPTIMEHERALD_GID in .env, and run as 1000:1000 when they are not set. These tests
 build the image from the Dockerfile, start the real compose files (MariaDB and
-Postgres) with credentials.ini owned by that user at mode 0600, and check that the
-process runs as that user and reads the file. A user ID that the image has no
+Postgres) with a credential in credentials.d owned by that user at mode 0600, and check
+that the process runs as that user and reads the file. A user ID that the image has no
 account for would otherwise stop Python from starting.
 
 Skipped by default -- set CONTAINER_USER_TEST=1 to opt in. Needs a real Docker
@@ -38,7 +38,7 @@ IMAGE = "uh-container-user-test"
 INIT_IMAGE = "uh-container-user-test-init"
 CONFIG_FILES = ["alerts", "config", "maintenance", "monitors", "tags", "theme"]
 
-CREDENTIALS = "[t]\nusername = a\npassword = b\n"
+CREDENTIALS = "username = a\npassword = b\n"
 EXTRA_MONITORS = (
     '  - name: "Login test"\n'
     "    type: http\n"
@@ -47,7 +47,7 @@ EXTRA_MONITORS = (
 )
 
 # Reads /api/status from inside the container. It answers 503 while the
-# configuration has an error, such as a credentials.ini the user can't read.
+# configuration has an error, such as a credentials.d file the user can't read.
 PROBE = (
     "import urllib.request, urllib.error\n"
     "try:\n"
@@ -101,8 +101,10 @@ def _write_stack(tmp_path, engine, ids):
         shutil.copy(REPO_ROOT / f"{stem}.default.yaml", config / f"{stem}.yaml")
     with open(config / "monitors.yaml", "a") as handle:
         handle.write(EXTRA_MONITORS)
-    (config / "credentials.ini").write_text(CREDENTIALS)
-    os.chmod(config / "credentials.ini", 0o600)
+    (config / "credentials.d").mkdir()
+    (config / "credentials.d" / "t.ini").write_text(CREDENTIALS)
+    os.chmod(config / "credentials.d" / "t.ini", 0o600)
+    os.chmod(config / "credentials.d", 0o700)
 
     lines = [
         "MARIADB_ROOT_PASSWORD=container-user-test",
@@ -119,11 +121,11 @@ def _write_stack(tmp_path, engine, ids):
     (tmp_path / ".env").write_text("\n".join(lines) + "\n")
 
     # The runner's own account owns the files. A throwaway root container hands
-    # credentials.ini to the user the container will run as.
+    # credentials.d to the user the container will run as.
     result = _run([
         "docker", "run", "--rm", "--user", "0", "-v", f"{config}:/c",
         "--entrypoint", "chown",
-        IMAGE, owner, "/c/credentials.ini",
+        IMAGE, "-R", owner, "/c/credentials.d",
     ])
     assert result.returncode == 0, result.stdout
     return f"{name}-uptimeherald", name

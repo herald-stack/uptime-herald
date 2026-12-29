@@ -7,13 +7,16 @@ config.py - Loads and validates the configuration files.
 
 import configparser
 import copy
+import difflib
 import functools
 import hashlib
+import io
 import ipaddress
 import logging
 import math
 import os
 import re
+import stat
 import string
 import unicodedata
 from datetime import datetime
@@ -23,11 +26,13 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 
+from src import warning_log
 from src.config_keys import PUSH_SECRET_KEYS, find_unknown_settings
 from src.hostnames import to_dns_name
 from src.i18n import DOMAIN, LOCALES_DIR
+from src.log_safety import hidden
 
-VERSION = "1.0.3"
+VERSION = "1.0.4"
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +40,9 @@ logger = logging.getLogger(__name__)
 # --------------------------------------------------------------------------------------
 class ConfigError(Exception):
     """Configuration error."""
+
+    # Its text is written for the person who reads it, so /api/warnings keeps it.
+    is_public = True
 
 
 # A problem found at startup that stops monitoring but not the web server, such
@@ -50,6 +58,13 @@ def set_startup_problem(message: str | None) -> None:
     """Set the startup problem load_config() reports, or clear it with None."""
     global _startup_problem
     _startup_problem = message
+
+
+# --------------------------------------------------------------------------------------
+def has_startup_problem() -> bool:
+    """Whether load_config() is reporting a startup problem, which takes recreating the
+    container to clear, and not an error in a file."""
+    return _startup_problem is not None
 
 
 # How long a check waits for a response when neither the monitor nor
@@ -732,6 +747,104 @@ def _deep_merge(base, override):
 
 
 # --------------------------------------------------------------------------------------
+YAML_MAX_BYTES = 512 * 1024
+
+
+# --------------------------------------------------------------------------------------
+class _DuplicateSetting(yaml.YAMLError):
+    """A name written twice in the same mapping of a YAML file."""
+
+    def __init__(self, name, first_line: int, line: int):
+        super().__init__(name)
+        self.name = name
+        self.first_line = first_line
+        self.line = line
+
+
+class _SafeValueLoader(yaml.SafeLoader):
+    """SafeLoader that reports a value it can't convert, such as an unquoted date that
+    does not exist, as a YAML error with its line. The value is not repeated."""
+
+    def construct_object(self, node, deep=False):
+        try:
+            return super().construct_object(node, deep)
+        except (ValueError, TypeError, ArithmeticError, AttributeError, LookupError):
+            kind = {
+                "tag:yaml.org,2002:timestamp": "a date or time that does not exist",
+                "tag:yaml.org,2002:int": "a number that can't be read",
+            }.get(node.tag, "a value that can't be read")
+            raise yaml.constructor.ConstructorError(
+                None, None, f"found {kind}, put it in quotes if it is text",
+                node.start_mark,
+            ) from None
+
+
+class _StrictLoader(_SafeValueLoader):
+    """SafeLoader that refuses a name written twice in one mapping.
+
+    PyYAML keeps the last value and says nothing, so a repeated setting changes
+    a value without a sign, and a repeated heading such as `monitors:` drops
+    everything under the first one. A `<<` merge key is skipped, because a name
+    that overrides a merged one is meant.
+    """
+
+    def construct_mapping(self, node, deep=False):
+        if isinstance(node, yaml.MappingNode):
+            seen: dict = {}
+            for key_node, _ in node.value:
+                if key_node.tag == "tag:yaml.org,2002:merge":
+                    continue
+                key = self.construct_object(key_node, deep=True)
+                try:
+                    if key in seen:
+                        raise _DuplicateSetting(
+                            key, seen[key], key_node.start_mark.line + 1
+                        )
+                    seen[key] = key_node.start_mark.line + 1
+                except TypeError:
+                    continue  # an unhashable key, which the constructor rejects
+        return super().construct_mapping(node, deep)
+
+
+# The part of a YAML error message that quotes the file.
+_YAML_QUOTED_RE = re.compile(r"\b(alias|anchor|tag|handle) (['\"]).*\2")
+
+
+# --------------------------------------------------------------------------------------
+def _yaml_problem(error: yaml.YAMLError) -> str:
+    """What is wrong with a YAML file and where, without any text from the file.
+
+    The message is shown on the dashboard and in the API, and the line it is about can
+    hold a secret. An alias, an anchor, or a tag is named by PyYAML in its message, and
+    a password that starts with * or & or ! is read as one.
+    """
+    return _YAML_QUOTED_RE.sub(r"\1", str(error))
+
+
+class _NamedBytes(io.BytesIO):
+    """The contents of a file, with the name a YAML error gives the file."""
+
+    name: str
+
+
+# --------------------------------------------------------------------------------------
+def _parse_yaml(data: bytes, path: Path, loader_class) -> object:
+    """Parse the contents of a YAML file. Any problem in it is a YAMLError."""
+    # PyYAML adds the text of the line to an error when it is given the contents, and
+    # only the file name, line, and column when it is given a file.
+    stream = _NamedBytes(data)
+    stream.name = str(path)
+    try:
+        loader = loader_class(stream)
+        try:
+            return loader.get_single_data()
+        finally:
+            loader.dispose()
+    except RecursionError:
+        raise yaml.YAMLError("it is nested too deeply") from None
+
+
+# --------------------------------------------------------------------------------------
 def _load_yaml_file(path: Path, default):
     """Load a YAML file, returning a deep copy of default if not found.
 
@@ -748,10 +861,22 @@ def _load_yaml_file(path: Path, default):
     if not path.exists():
         return copy.deepcopy(default)
     try:
-        with open(path) as f:
-            raw = yaml.safe_load(f)
+        with open(path, "rb") as f:
+            data = f.read(YAML_MAX_BYTES + 1)
+        if len(data) > YAML_MAX_BYTES:
+            raise ConfigError(
+                f"{path.name} is larger than {YAML_MAX_BYTES // 1024} KB — a "
+                f"configuration file holds settings, so check for anything "
+                f"else that was added to it"
+            )
+        raw = _parse_yaml(data, path, _StrictLoader)
+    except _DuplicateSetting as e:
+        raise ConfigError(
+            f"{path.name} has '{e.name}' more than once, on line {e.first_line} "
+            f"and line {e.line} — keep only one of them"
+        )
     except yaml.YAMLError as e:
-        raise ConfigError(f"Invalid YAML in {path.name}: {e}")
+        raise ConfigError(f"Invalid YAML in {path.name}: {_yaml_problem(e)}") from None
     except OSError as e:
         raise ConfigError(f"Could not read {path.name}: {e}")
     if raw is None:
@@ -1028,39 +1153,111 @@ def _is_valid_host(value) -> bool:
     )
 
 
-# credentials.ini holds the basic-authentication credentials that http monitors
-# use, one section per credential, named with a label the user chooses:
+# A credential holds the basic-authentication login, the url, or both, of an http
+# monitor, the secret of a push alert, or the SMTP login of the email alert. Each is
+# written as its own file in the credentials.d folder, named with a label the user
+# chooses:
 #
-#     [wiki-login]
+#     credentials.d/wiki-login.ini
+#
 #     username = your-username-here
 #     password = p@ss w0rd#1
 #
 # A monitor names a credential with `credentials: "wiki-login"`, and several
-# monitors can name the same one. Documented at
-# https://uptimeherald.org/docs/credentials/. The file is read with
-# the standard library's configparser, with its extras turned off so a
-# password is taken exactly as written: no % expansion, no inline comments,
+# monitors can name the same one. The file name is the label, so two credentials
+# cannot have the same label, and a program that cannot read the files can still list
+# the folder to see which labels exist. Documented at
+# https://uptimeherald.org/docs/credentials/.
+#
+# credentials.ini, one section per credential, is the older way of writing the same
+# thing. It still works, and it is read together with the folder. A label in both is an
+# error. It is deprecated and stops working in 1.2.0.
+#
+# Both are read with the standard library's configparser, with its extras turned off
+# so a password is taken exactly as written: no % expansion, no inline comments,
 # "=" is the only separator, and a section named DEFAULT is not special.
 # Error messages never include the text of a line, because that text can be
 # a password and error messages are shown on the dashboard.
 CREDENTIALS_FILE = "credentials.ini"
+CREDENTIALS_DIR = "credentials.d"
+CREDENTIAL_SUFFIX = ".ini"
+CREDENTIALS_REMOVED_IN = "1.2.0"
 _CREDENTIAL_KEYS = ("username", "password")
+# The one section a file in credentials.d is read under. It is never shown.
+_FILE_SECTION = "credential"
+
+# The most a credential file may hold. A real credential is a few lines, and the
+# template with all its comments is about 4 KB, so a larger file is a mistake such
+# as a backup or a log copied into the folder.
+CREDENTIAL_MAX_BYTES = 16 * 1024
 
 
-# --------------------------------------------------------------------------------------
-def _load_credentials_file(path: Path) -> dict:
-    """Read credentials.ini into {label: {setting: value}}.
+class Credentials(dict):
+    """{label: {setting: value}}, with where each label was written.
 
-    A missing file is an empty result. A label holds the settings of whatever
-    uses it. A monitor takes a username and a password (see
-    _check_monitor_credential), and a push alert takes the settings of its
-    channel that carry a token, a key, or a password (see
-    _resolve_push_alert_credentials). What a label holds is checked where it is
-    used, so a label nothing uses is only reported as unused.
+    Labels are stored in lower case, because they are not case sensitive. `where`
+    names the file, and the section of credentials.ini, for an error message.
     """
-    if not path.exists():
-        return {}
-    parser = configparser.ConfigParser(
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._where: dict[str, str] = {}
+        self._place: dict[str, str] = {}
+
+    def add(self, label: str, settings: dict, where: str, place: str) -> None:
+        key = label.lower()
+        self[key] = settings
+        self._where[key] = where
+        self._place[key] = place
+
+    def where(self, label: str) -> str:
+        """"credentials.ini [label]" or "credentials.d/label.ini"."""
+        return self._where.get(label.lower(), f"{CREDENTIALS_FILE} [{label}]")
+
+    def place(self, label: str) -> str:
+        """"credentials.ini" or "credentials.d"."""
+        return self._place.get(label.lower(), CREDENTIALS_FILE)
+
+
+def _credential_where(credentials: dict, label: str) -> str:
+    """Where a label was written, for an error message, whatever `credentials` is."""
+    if isinstance(credentials, Credentials):
+        return credentials.where(label)
+    return f"{CREDENTIALS_FILE} [{label}]"
+
+
+def _credential_place(credentials: dict, label: str) -> str:
+    """The file or folder a label was written in, whatever `credentials` is."""
+    if isinstance(credentials, Credentials):
+        return credentials.place(label)
+    return CREDENTIALS_FILE
+
+
+# Every setting a credential can hold, whatever uses it.
+_ALL_CREDENTIAL_KEYS = sorted(
+    {*_CREDENTIAL_KEYS, *(key for keys in PUSH_SECRET_KEYS.values() for key in keys)}
+)
+
+
+def _shown_setting(name: str) -> str:
+    """How an error names a setting of a credential file. A name that is nothing like a
+    real setting is not repeated, because a secret that has an = in it and was written
+    on a line of its own is read as a setting. No setting has a space or a colon, so a
+    name with one holds what followed it, such as a password."""
+    if not re.search(r"[\s:]", name) and difflib.get_close_matches(
+        name, _ALL_CREDENTIAL_KEYS, n=1, cutoff=0.6
+    ):
+        return f"the setting {name!r}"
+    return "a line that is not one of its settings"
+
+
+def _repeated_setting(name: str) -> str:
+    """How an error names a setting that is written twice (see _shown_setting)."""
+    return repr(name) if name in _ALL_CREDENTIAL_KEYS else "the same setting"
+
+
+def _new_parser() -> configparser.ConfigParser:
+    return configparser.ConfigParser(
         interpolation=None,
         delimiters=("=",),
         comment_prefixes=("#",),
@@ -1069,21 +1266,64 @@ def _load_credentials_file(path: Path) -> dict:
         empty_lines_in_values=False,
         strict=True,
     )
+
+
+# credentials.ini has been warned about, so the warning is logged once. The config is
+# re-read constantly, and the warning would repeat in the logs without end.
+_INI_DEPRECATION_WARNED = False
+
+
+# --------------------------------------------------------------------------------------
+def _read_credential_text(path: Path, where: str) -> str:
+    """The text of a credential file. `where` names it in an error message.
+
+    Refuses a file larger than CREDENTIAL_MAX_BYTES without reading the rest of it,
+    and drops a BOM, which some Windows editors write at the start of a UTF-8 file.
+    """
     try:
-        parser.read_string(path.read_text(encoding="utf-8"), source=CREDENTIALS_FILE)
+        with path.open("rb") as handle:
+            data = handle.read(CREDENTIAL_MAX_BYTES + 1)
     except OSError as e:
         raise ConfigError(
-            f"{CREDENTIALS_FILE} can't be read: {e.strerror or 'unknown error'}"
+            f"{where} can't be read: {e.strerror or 'unknown error'}"
         ) from None
+    if len(data) > CREDENTIAL_MAX_BYTES:
+        raise ConfigError(
+            f"{where} is larger than {CREDENTIAL_MAX_BYTES // 1024} KB — a "
+            f"credential file holds only a few lines"
+        )
+    try:
+        return data.decode("utf-8-sig")
     except UnicodeDecodeError:
-        raise ConfigError(f"{CREDENTIALS_FILE} must be a UTF-8 text file") from None
+        raise ConfigError(f"{where} must be a UTF-8 text file") from None
+
+
+# --------------------------------------------------------------------------------------
+def _load_credentials_file(path: Path) -> Credentials:
+    """Read credentials.ini into {label: {setting: value}}.
+
+    A missing file is an empty result. A label holds the settings of whatever
+    uses it. A monitor takes a username and a password, a url, or both (see
+    _check_monitor_credential), and a push alert takes the settings of its
+    channel that carry a token, a key, or a password (see
+    _resolve_push_alert_credentials). What a label holds is checked where it is
+    used, so a label nothing uses is only reported as unused.
+    """
+    credentials = Credentials()
+    if not path.exists():
+        return credentials
+    parser = _new_parser()
+    text = _read_credential_text(path, CREDENTIALS_FILE)
+    try:
+        parser.read_string(text, source=CREDENTIALS_FILE)
     except configparser.DuplicateSectionError as e:
         raise ConfigError(
             f"{CREDENTIALS_FILE} has the credential [{e.section}] more than once"
         ) from None
     except configparser.DuplicateOptionError as e:
         raise ConfigError(
-            f"{CREDENTIALS_FILE} sets {e.option!r} twice in [{e.section}]"
+            f"{CREDENTIALS_FILE} sets {_repeated_setting(e.option)} twice in "
+            f"[{e.section}]"
         ) from None
     except configparser.Error as e:
         line = getattr(e, "lineno", None)
@@ -1092,7 +1332,6 @@ def _load_credentials_file(path: Path) -> dict:
             f"{CREDENTIALS_FILE} is not valid{where}: each credential is a [label] "
             f"line followed by setting = value lines"
         ) from None
-    credentials = {}
     written: dict[str, str] = {}
     for label in parser.sections():
         _check_credential_label(label)
@@ -1103,49 +1342,293 @@ def _load_credentials_file(path: Path) -> dict:
                 f"the same label — labels are not case sensitive"
             )
         written[key] = label
-        credentials[key] = dict(parser.items(label))
+        credentials.add(
+            label, dict(parser.items(label)),
+            f"{CREDENTIALS_FILE} [{label}]", CREDENTIALS_FILE,
+        )
     return credentials
 
 
 # --------------------------------------------------------------------------------------
-def _check_credential_label(label: str) -> None:
+def _read_credential_file(path: Path, name: str) -> dict:
+    """Read one file of credentials.d into {setting: value}."""
+    where = f"{CREDENTIALS_DIR}/{name}"
+    parser = _new_parser()
+    text = _read_credential_text(path, where)
+    try:
+        parser.read_string(f"[{_FILE_SECTION}]\n{text}", source=where)
+    except configparser.DuplicateSectionError:
+        raise ConfigError(
+            f"{where} has a [section] line — a file in {CREDENTIALS_DIR} holds only "
+            f"setting = value lines, and its file name is the label"
+        ) from None
+    except configparser.DuplicateOptionError as e:
+        raise ConfigError(f"{where} sets {_repeated_setting(e.option)} twice") from None
+    except configparser.Error as e:
+        # The header added above is line 1 of what was parsed, and the text of a
+        # line is never shown.
+        errors = getattr(e, "errors", None)
+        line = errors[0][0] if errors else getattr(e, "lineno", None)
+        near = f" near line {line - 1}" if line and line > 1 else ""
+        raise ConfigError(
+            f"{where} is not valid{near}: it holds only setting = value lines"
+        ) from None
+    if parser.sections() != [_FILE_SECTION]:
+        raise ConfigError(
+            f"{where} has a [section] line — a file in {CREDENTIALS_DIR} holds only "
+            f"setting = value lines, and its file name is the label"
+        )
+    return dict(parser.items(_FILE_SECTION))
+
+
+# --------------------------------------------------------------------------------------
+def _check_credential_entry(entry: Path, shown_where: str) -> None:
+    """Raise unless an entry of credentials.d is a file named <label>.ini."""
+    try:
+        is_file = stat.S_ISREG(entry.stat().st_mode)
+    except OSError as e:
+        raise ConfigError(
+            f"{shown_where} can't be read: {e.strerror or 'unknown error'}"
+        ) from None
+    if not is_file:
+        raise ConfigError(
+            f"{shown_where} is not a file — {CREDENTIALS_DIR} holds only "
+            f"<label>{CREDENTIAL_SUFFIX} files"
+        )
+    if not entry.name.endswith(CREDENTIAL_SUFFIX):
+        raise ConfigError(
+            f"{shown_where} is not named <label>{CREDENTIAL_SUFFIX} — "
+            f"{CREDENTIALS_DIR} holds only <label>{CREDENTIAL_SUFFIX} files, so "
+            f"rename it or remove it"
+        )
+
+
+# --------------------------------------------------------------------------------------
+def _load_credentials_folder(path: Path) -> Credentials:
+    """Read credentials.d into {label: {setting: value}}.
+
+    Each file is named <label>.ini and holds the settings of that credential. A
+    missing folder is an empty result. A file that begins with a period or ends with
+    a tilde is an editor's leftover and is skipped. Any other file that is not
+    named <label>.ini is an error, so a mistyped name is never ignored without a word.
+    """
+    credentials = Credentials()
+    if not path.exists():
+        return credentials
+    if not path.is_dir():
+        raise ConfigError(f"{CREDENTIALS_DIR} must be a folder")
+    try:
+        entries = sorted(path.iterdir(), key=lambda entry: entry.name)
+    except OSError as e:
+        raise ConfigError(
+            f"{CREDENTIALS_DIR} can't be read: {e.strerror or 'unknown error'}"
+        ) from None
+    written: dict[str, str] = {}
+    for entry in entries:
+        name = entry.name
+        if name.startswith(".") or name.endswith("~"):
+            continue
+        try:
+            name.encode("utf-8")
+        except UnicodeEncodeError:
+            # The name has bytes that are not UTF-8. Showing it as it is would break
+            # the page or the answer that carries the error.
+            shown = name.encode("utf-8", "replace").decode("utf-8")
+            raise ConfigError(
+                f"{CREDENTIALS_DIR}/{shown} has a file name that is not valid UTF-8 "
+                f"— rename it"
+            ) from None
+        where = f"{CREDENTIALS_DIR}/{name}"
+        # A name with a newline or another control character is shown escaped, so it
+        # cannot add a line to the error, the log, or a notice.
+        shown_where = (
+            f"{CREDENTIALS_DIR}/{name!r}" if _has_control_character(name) else where
+        )
+        _check_credential_entry(entry, shown_where)
+        label = name[: -len(CREDENTIAL_SUFFIX)]
+        _check_credential_label(label, CREDENTIALS_DIR)
+        key = label.lower()
+        if key in written:
+            raise ConfigError(
+                f"{CREDENTIALS_DIR} has {written[key]}{CREDENTIAL_SUFFIX} and "
+                f"{name}, which are the same label — labels are not case sensitive"
+            )
+        written[key] = label
+        credentials.add(
+            label, _read_credential_file(entry, name), where, CREDENTIALS_DIR
+        )
+    return credentials
+
+
+# --------------------------------------------------------------------------------------
+def _load_credentials(base_dir: Path) -> Credentials:
+    """Read every credential, from credentials.d and from credentials.ini.
+
+    credentials.ini is deprecated. It still loads, and a warning says so once. A label
+    that is written in both places is an error, because nothing could say which one
+    a monitor means.
+    """
+    global _INI_DEPRECATION_WARNED
+    credentials = _load_credentials_folder(base_dir / CREDENTIALS_DIR)
+    legacy = _load_credentials_file(base_dir / CREDENTIALS_FILE)
+    if legacy and not _INI_DEPRECATION_WARNED:
+        _INI_DEPRECATION_WARNED = True
+        logger.warning(
+            "%s is deprecated and stops working in %s. Move each credential to "
+            "its own file in %s, named <label>%s.",
+            CREDENTIALS_FILE, CREDENTIALS_REMOVED_IN, CREDENTIALS_DIR,
+            CREDENTIAL_SUFFIX, extra={"topic": "config:ini"},
+        )
+    elif not legacy:
+        _INI_DEPRECATION_WARNED = False
+    for key, settings in legacy.items():
+        if key in credentials:
+            raise ConfigError(
+                f"The label [{key}] is written in both {CREDENTIALS_FILE} and "
+                f"{credentials.where(key)} — write it in only one of them"
+            )
+        credentials.add(
+            key, settings, legacy.where(key), CREDENTIALS_FILE
+        )
+    return credentials
+
+
+# --------------------------------------------------------------------------------------
+def _check_credential_label(label: str, source: str = CREDENTIALS_FILE) -> None:
     """A label follows the rules for a monitor's name (see _validate_monitor_name):
-    not blank, no control character such as a tab, and no space at either end."""
+    not blank, no control character such as a tab, and no space at either end.
+    `source` is the file or folder the label is in."""
     if not label.strip():
         raise ConfigError(
-            f"{CREDENTIALS_FILE} has a blank label, [{label}] — write a label "
+            f"{source} has a blank label, [{label}] — write a label "
             f"between the brackets"
         )
     if label != label.strip():
         raise ConfigError(
-            f"{CREDENTIALS_FILE} has the label [{label}], which starts or ends "
+            f"{source} has the label [{label}], which starts or ends "
             f"with a space — remove it"
         )
     if _has_control_character(label):
         raise ConfigError(
-            f"{CREDENTIALS_FILE} has the label [{label!r}], which holds a tab or "
+            f"{source} has the label [{label!r}], which holds a tab or "
             f"another control character — remove it"
         )
 
 
 # --------------------------------------------------------------------------------------
-def _check_monitor_credential(label: str, values: dict) -> dict:
-    """Check the credential a monitor uses and return its username and password."""
-    unknown = sorted(set(values) - set(_CREDENTIAL_KEYS))
+def _check_monitor_credential(label: str, values: dict, where: str) -> dict:
+    """Check the credential a monitor uses and return its settings. It holds a login, a
+    url, or both. `where` is the file the credential is written in."""
+    unknown = sorted(set(values) - set(_CREDENTIAL_KEYS) - {"url"})
     if unknown:
         raise ConfigError(
-            f"{CREDENTIALS_FILE} [{label}] is used by a monitor and has the "
-            f"setting {unknown[0]!r} — a monitor's credential takes only "
-            f"username and password"
+            f"{where} is used by a monitor and has "
+            f"{_shown_setting(unknown[0])} — a monitor's credential takes only "
+            f"username, password, and url"
         )
     missing = [k for k in _CREDENTIAL_KEYS if k not in values]
-    if missing:
+    url_alone = "url" in values and len(missing) == len(_CREDENTIAL_KEYS)
+    if missing and not url_alone:
         raise ConfigError(
-            f"{CREDENTIALS_FILE} [{label}] is missing "
+            f"{where} is missing "
             f"{' and '.join(missing)} — write both username and password; "
             f"a value may be left empty (for example 'password =')"
         )
-    return {k: values[k] for k in _CREDENTIAL_KEYS}
+    return dict(values)
+
+
+# --------------------------------------------------------------------------------------
+def _secret_url_problem(address: str) -> str | None:
+    """Return what is wrong with a url kept in a credential, or None if it is fine.
+    The answer repeats no part of the url."""
+    if not address.startswith(("http://", "https://")):
+        return "it must start with http:// or https://"
+    if "@" in re.split(r"[/?#]", address.partition("://")[2])[0]:
+        return (
+            "it has a username or password — write them on their own username "
+            "and password lines"
+        )
+    return _without_parts(_url_problem(address))
+
+
+# --------------------------------------------------------------------------------------
+def _without_parts(problem: str | None) -> str | None:
+    """A problem of a secret url, without the part of the url that some repeat."""
+    if problem and not problem.startswith((
+        "it must start with", "it has a fragment", "it contains a space",
+    )):
+        return "its host, port, path, or query is not valid"
+    return problem
+
+
+# --------------------------------------------------------------------------------------
+def _written_label(label: object) -> str:
+    """What was written for `credentials`, when it isn't a label. Only blank text is
+    repeated, since anything else may be the secret itself."""
+    return repr(label) if isinstance(label, str) else "that are not a label"
+
+
+def _named_label(label: str) -> str:
+    """A label that was not found, for a message. A url written there is not shown."""
+    return "that hold a url" if "://" in label else f"'{label}'"
+
+
+def _bad_label(name: object, label: object) -> str:
+    return (
+        f"Monitor '{name}' has credentials {_written_label(label)} — expected the "
+        f"label of a credential in {CREDENTIALS_DIR}"
+    )
+
+
+# --------------------------------------------------------------------------------------
+def _refuse_label_without_url(monitor: dict) -> None:
+    """Report a label that isn't text on a monitor that has no url of its own. One
+    with a url is left to _validate_monitor_credentials()."""
+    if "credentials" in monitor and "url" not in monitor:
+        raise ConfigError(_bad_label(monitor.get("name"), monitor["credentials"]))
+
+
+# --------------------------------------------------------------------------------------
+def _fill_secret_urls(monitors: list, credentials: dict) -> set[str]:
+    """Give each http monitor whose credential holds a url that url, and return the
+    names of those monitors, whose urls are only shown as far as the host and port."""
+    filled: set[str] = set()
+    for monitor in monitors:
+        label = monitor.get("credentials")
+        if monitor.get("type") != "http":
+            continue
+        if not isinstance(label, str) or not label.strip():
+            _refuse_label_without_url(monitor)
+            continue
+        values = credentials.get(label.lower())
+        if "url" not in monitor:
+            # Without a url of its own the monitor depends on the credential, so a
+            # mistake there is reported as that and not as a missing url.
+            if values is None:
+                raise ConfigError(
+                    f"Monitor '{monitor.get('name')}' uses credentials "
+                    f"{_named_label(label)}, which is not a credential in "
+                    f"{CREDENTIALS_DIR} or {CREDENTIALS_FILE}"
+                )
+            _check_monitor_credential(
+                label, values, _credential_where(credentials, label)
+            )
+        if not values or "url" not in values:
+            continue
+        name, address = monitor.get("name"), values["url"]
+        where = _credential_where(credentials, label)
+        if "url" in monitor:
+            raise ConfigError(
+                f"Monitor '{name}' has a url line, and {where} holds a url too — "
+                f"write the url in only one of them"
+            )
+        problem = _secret_url_problem(address)
+        if problem:
+            raise ConfigError(f"{where} has a url that is not valid — {problem}")
+        monitor["url"] = address
+        if isinstance(name, str):
+            filled.add(name)
+    return filled
 
 
 # Monitors already warned about for sending a credential over plain http://. The
@@ -1162,25 +1645,66 @@ _UNUSED_CREDENTIAL_WARNED: set[str] = set()
 
 
 # --------------------------------------------------------------------------------------
+def forget_warnings(current: set[str]) -> None:
+    """Warn again about whatever is not in `current`, the warning topics of the
+    configuration in use. A configuration that then failed to load may have logged a
+    warning that is no longer listed."""
+    global _INI_DEPRECATION_WARNED
+    _INI_DEPRECATION_WARNED = _INI_DEPRECATION_WARNED and "config:ini" in current
+    _UNUSED_CREDENTIAL_WARNED.difference_update({
+        label for label in _UNUSED_CREDENTIAL_WARNED
+        if f"config:unused:{label}" not in current
+    })
+    _PLAIN_HTTP_CREDENTIAL_WARNED.difference_update({
+        said for said in _PLAIN_HTTP_CREDENTIAL_WARNED
+        if f"config:plain:{said[0]}" not in current
+    })
+
+
+# --------------------------------------------------------------------------------------
+def _config_warning_topics(config: dict, used_by_alerts: set[str]) -> list[str]:
+    """The /api/warnings topics of the configuration warnings that apply to `config`.
+    Each warning is logged only once, so this says which are still true."""
+    monitors = [m for m in config["monitors"] if "credentials" in m]
+    used = {m["credentials"] for m in monitors} | used_by_alerts
+    topics = [f"config:unused:{label}" for label in config["credentials"]
+              if label not in used]
+    topics += [
+        f"config:plain:{m['name']}" for m in monitors
+        if str(m.get("url", "")).lower().startswith("http://")
+    ]
+    if any(
+        _credential_place(config["credentials"], label) == CREDENTIALS_FILE
+        for label in config["credentials"]
+    ):
+        topics.append("config:ini")
+    return topics
+
+
+# --------------------------------------------------------------------------------------
 def _warn_unused_credentials(config: dict, used_by_alerts: set[str]) -> None:
-    """Log a warning for each credential in credentials.ini that no monitor or
-    push alert uses.
+    """Log a warning for each credential that no monitor or alert uses.
 
     Not an error: a credential may be waiting for a monitor or left over from one
     that was removed. The warning names the label and never shows the
-    username or password.
+    credential's values.
     """
     used = {m["credentials"] for m in config["monitors"] if "credentials" in m}
     used |= used_by_alerts
+    _UNUSED_CREDENTIAL_WARNED.intersection_update(config["credentials"])
+    _PLAIN_HTTP_CREDENTIAL_WARNED.intersection_update(
+        (m["name"], m.get("url")) for m in config["monitors"] if "credentials" in m
+    )
     for label in config["credentials"]:
         if label in used:
             _UNUSED_CREDENTIAL_WARNED.discard(label)
         elif label not in _UNUSED_CREDENTIAL_WARNED:
             _UNUSED_CREDENTIAL_WARNED.add(label)
             logger.warning(
-                "The credential [%s] in %s is not used by any monitor or alert. "
+                "The credential '%s' in %s is not used by any monitor or alert. "
                 "Remove it, or name it with 'credentials' on a monitor or an alert.",
-                label, CREDENTIALS_FILE,
+                hidden(label), _credential_place(config["credentials"], label),
+                extra={"topic": f"config:unused:{label}"},
             )
 
 
@@ -1192,7 +1716,7 @@ def _validate_monitor_credentials(monitor: dict, credentials: dict) -> None:
         raise ConfigError(
             f"Monitor '{name}' has a username or password in its url — "
             f"remove it and use the 'credentials' setting with a credential in "
-            f"{CREDENTIALS_FILE} instead"
+            f"{CREDENTIALS_DIR} instead"
         )
     if "credentials" not in monitor:
         return
@@ -1203,18 +1727,17 @@ def _validate_monitor_credentials(monitor: dict, credentials: dict) -> None:
         )
     label = monitor["credentials"]
     if not isinstance(label, str) or not label.strip():
-        raise ConfigError(
-            f"Monitor '{name}' has credentials {label!r} — expected the label "
-            f"of a credential in {CREDENTIALS_FILE}"
-        )
+        raise ConfigError(_bad_label(name, label))
     if label.lower() not in credentials:
         raise ConfigError(
-            f"Monitor '{name}' uses credentials '{label}', which is not a "
-            f"credential in {CREDENTIALS_FILE}"
+            f"Monitor '{name}' uses credentials {_named_label(label)}, which is not a "
+            f"credential in {CREDENTIALS_DIR} or {CREDENTIALS_FILE}"
         )
-    _check_monitor_credential(label, credentials[label.lower()])
-    # Labels are not case sensitive. Stored lowercase, like the labels in
-    # credentials.ini, so the lookups in main.py and the unused check match.
+    _check_monitor_credential(
+        label, credentials[label.lower()], _credential_where(credentials, label)
+    )
+    # Labels are not case sensitive. Stored lowercase, like the labels of the
+    # credentials, so the lookups in main.py and the unused check match.
     monitor["credentials"] = label.lower()
     # Allowed on purpose, since plenty of internal devices only speak http://,
     # but logged once: the credential is sent unencrypted on every check.
@@ -1223,10 +1746,9 @@ def _validate_monitor_credentials(monitor: dict, credentials: dict) -> None:
     ):
         _PLAIN_HTTP_CREDENTIAL_WARNED.add((name, monitor["url"]))
         logger.warning(
-            "Monitor '%s' sends its credential over plain http://, so the username "
-            "and password are not encrypted on the network. Use an https:// "
-            "url if the site supports one.",
-            name,
+            "Monitor '%s' sends its credential over plain http://, so it is not "
+            "encrypted on the network. Use an https:// url if the site supports one.",
+            name, extra={"topic": f"config:plain:{name}"},
         )
 
 
@@ -1297,7 +1819,8 @@ def _url_host_problem(host: str, port: str | None) -> str | None:
 def _url_port_problem(port: str | None) -> str | None:
     """Return what is wrong with the port of an http monitor's url."""
     if port is not None and not (
-        port.isascii() and port.isdigit() and 1 <= int(port) <= 65535
+        port.isascii() and port.isdigit() and len(port) <= 10
+        and 1 <= int(port) <= 65535
     ):
         return (
             "the port must be a whole number from 1 to 65535 "
@@ -1739,7 +2262,7 @@ def _resolve_email_credentials(email_cfg: dict, credentials: dict) -> set[str]:
     """Add the SMTP username and password of the email alert, and return the
     label used.
 
-    The login is written in credentials.ini, and the email settings name its
+    The login is written in credentials.d, and the email settings name its
     label with `credentials`, as a push alert does. SMTP_USER and SMTP_PASSWORD
     in the environment were where the login was read from before, and the
     compose files pass an unset one in as an empty string, which counts as not
@@ -1757,7 +2280,8 @@ def _resolve_email_credentials(email_cfg: dict, credentials: dict) -> set[str]:
             f"in the environment, which is no longer where the SMTP login is read "
             f"from — remove {'it' if len(leftover) == 1 else 'them'} from .env and "
             f"from the environment section of docker-compose.yaml. Write the "
-            f"username and password under a [label] in {CREDENTIALS_FILE}, and "
+            f"username and password in a file in {CREDENTIALS_DIR} named "
+            f"<label>{CREDENTIAL_SUFFIX}, and "
             f"name the label with 'credentials' in the email settings of "
             f"alerts.yaml (https://uptimeherald.org/docs/credentials/#email-credentials)"
         )
@@ -1769,26 +2293,27 @@ def _resolve_email_credentials(email_cfg: dict, credentials: dict) -> set[str]:
     where = "the email settings in alerts.yaml"
     if not isinstance(label, str) or not label.strip():
         raise ConfigError(
-            f"{where} has credentials {label!r} — expected the label of a "
-            f"credential in {CREDENTIALS_FILE}"
+            f"{where} has credentials {_written_label(label)} — expected the "
+            f"label of a credential in {CREDENTIALS_DIR}"
         )
     values = credentials.get(label.lower())
     if values is None:
         raise ConfigError(
-            f"{where} uses credentials '{label}', which is not a credential "
-            f"in {CREDENTIALS_FILE}"
+            f"{where} uses credentials {_named_label(label)}, which is not a "
+            f"credential in {CREDENTIALS_DIR} or {CREDENTIALS_FILE}"
         )
     unknown = sorted(set(values) - set(_CREDENTIAL_KEYS))
     if unknown:
         raise ConfigError(
-            f"{CREDENTIALS_FILE} [{label}] is used by {where} and has the "
-            f"setting {unknown[0]!r} — the email login takes only username "
+            f"{_credential_where(credentials, label)} is used by {where} and has "
+            f"{_shown_setting(unknown[0])} — the email login takes only username "
             f"and password"
         )
     missing = [k for k in _CREDENTIAL_KEYS if k not in values]
     if missing:
         raise ConfigError(
-            f"{CREDENTIALS_FILE} [{label}] is missing {' and '.join(missing)} — "
+            f"{_credential_where(credentials, label)} is missing "
+            f"{' and '.join(missing)} — "
             f"write both username and password; a value may be left empty "
             f"(for example 'password =')"
         )
@@ -2008,7 +2533,7 @@ def _validate_callmebot_channel(index: int, channel: dict) -> None:
             f"{value!r}) is missing required field(s): "
             f"{', '.join(missing)} — "
             + (
-                f"put api_key in {CREDENTIALS_FILE} and name that credential with "
+                f"put api_key in {CREDENTIALS_DIR} and name that credential with "
                 f"'credentials'" if "api_key" in missing
                 else "set them in alerts.yaml"
             )
@@ -2075,6 +2600,18 @@ def _validate_ntfy_priority(index: int, channel: dict) -> None:
 
 
 # --------------------------------------------------------------------------------------
+def _without_userinfo(url: str) -> str:
+    """The url without a username and password before the host. A push alert may have
+    them, for a service that asks for a login, and _url_problem() does not check a url
+    that does."""
+    scheme, separator, rest = url.partition("://")
+    authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
+    if "@" not in authority:
+        return url
+    return f"{scheme}{separator}{rest[authority.rindex('@') + 1:]}"
+
+
+# --------------------------------------------------------------------------------------
 def _validate_push_alert_url(index: int, ctype: str, channel: dict) -> None:
     """The url of a push alert, for the types that have one, follows the same
     rule as the url of an http monitor. The error says which part is wrong and
@@ -2082,14 +2619,27 @@ def _validate_push_alert_url(index: int, ctype: str, channel: dict) -> None:
     if "url" not in _REQUIRED_CHANNEL_FIELDS[ctype]:
         return
     url = channel["url"]
-    problem = (
-        "it must start with http:// or https://"
-        if not isinstance(url, str) else _url_problem(url)
-    )
+    if isinstance(url, str):
+        problem = _without_parts(
+            _url_problem(url) or _url_problem(_without_userinfo(url))
+        )
+    else:
+        problem = "it must start with http:// or https://"
     if problem:
         raise ConfigError(
             f"alerts.push_alerts[{index}] (type {ctype!r}) has a url that is "
             f"not valid — {problem}"
+        )
+
+
+# --------------------------------------------------------------------------------------
+def _refuse_login_in_ntfy_url(index: int, channel: dict) -> None:
+    """The url of an ntfy alert is written in alerts.yaml, so it carries no login."""
+    if _without_userinfo(channel["url"]) != channel["url"]:
+        raise ConfigError(
+            f"alerts.push_alerts[{index}] (type 'ntfy') has a username or password "
+            f"in its url — remove it, put them in a file in {CREDENTIALS_DIR}, and "
+            f"name that credential with 'credentials'"
         )
 
 
@@ -2105,7 +2655,7 @@ _TELEGRAM_CHAT_ID_RE = re.compile(r"-?[0-9]+|@[A-Za-z0-9_]{5,32}")
 def _check_secret_text(label: str, name: str, value, *, spaces: bool) -> None:
     """Raise unless `value` has no control characters (and, unless `spaces`, no
     whitespace at all), at most 255 characters. The value is read from
-    credentials.ini, so it is always text."""
+    credentials.d, so it is always text."""
     if _has_control_character(value) or (
         not spaces and any(c.isspace() for c in value)
     ):
@@ -2152,7 +2702,7 @@ def _check_ntfy_credentials(label: str, channel: dict) -> None:
 
 # --------------------------------------------------------------------------------------
 def _check_callmebot_api_key(label: str, key: str) -> None:
-    """The key is read from credentials.ini, so it is always text."""
+    """The key is read from credentials.d, so it is always text."""
     text = key
     if (
         not text
@@ -2188,7 +2738,7 @@ def _resolve_push_alert_credentials(alerts_cfg: dict, credentials: dict) -> set[
     """Add each push alert's credential to the alert, and return the labels used.
 
     The settings that carry a token, a key, or a password (PUSH_SECRET_KEYS) are
-    written in credentials.ini and never in alerts.yaml, so alerts.yaml can be
+    written in credentials.d and never in alerts.yaml, so alerts.yaml can be
     shared, kept in version control, or edited by someone else without giving
     anything away. An alert names its credential with `credentials`, and the
     credential's settings are added to the alert as if they had been written
@@ -2211,33 +2761,78 @@ def _resolve_push_alert_credentials(alerts_cfg: dict, credentials: dict) -> set[
         if written:
             raise ConfigError(
                 f"{where} has {written[0]} in alerts.yaml — it carries a "
-                f"secret, so it belongs in {CREDENTIALS_FILE}. Write it under a "
-                f"[label] there, and name the label with 'credentials' in this alert"
+                f"secret, so it belongs in {CREDENTIALS_DIR}. Write it in a file "
+                f"there named <label>{CREDENTIAL_SUFFIX}, and name the label with "
+                f"'credentials' in this alert"
             )
         if "credentials" not in channel:
             continue
         label = channel.pop("credentials")
         if not isinstance(label, str) or not label.strip():
             raise ConfigError(
-                f"{where} has credentials {label!r} — expected the label of a "
-                f"credential in {CREDENTIALS_FILE}"
+                f"{where} has credentials {_written_label(label)} — expected the "
+                f"label of a credential in {CREDENTIALS_DIR}"
             )
         values = credentials.get(label.lower())
         if values is None:
             raise ConfigError(
-                f"{where} uses credentials '{label}', which is not a credential "
-                f"in {CREDENTIALS_FILE}"
+                f"{where} uses credentials {_named_label(label)}, which is not a "
+                f"credential in {CREDENTIALS_DIR} or {CREDENTIALS_FILE}"
             )
         unknown = [k for k in values if k not in secret_keys]
         if unknown:
             raise ConfigError(
-                f"{CREDENTIALS_FILE} [{label}] is used by {where} and has the "
-                f"setting {unknown[0]!r}, which this alert does not take — it takes "
+                f"{_credential_where(credentials, label)} is used by {where} and "
+                f"has {_shown_setting(unknown[0])}, which this alert does not take "
+                f"— it takes "
                 f"{', '.join(secret_keys)}"
             )
         channel.update(values)
         used.add(label.lower())
     return used
+
+
+# --------------------------------------------------------------------------------------
+def _validate_push_alert_name(index: int, channel: dict, seen_names: set) -> None:
+    """A push alert has a name, so that a warning about it says which alert it is.
+
+    The rules are those of a monitor's name, except that "all" is not reserved.
+    """
+    where = f"alerts.push_alerts[{index}]"
+    if "name" not in channel:
+        raise ConfigError(
+            f"{where} is missing the required 'name' — give each push alert a name "
+            f"that is not used by another push alert"
+        )
+    name = channel["name"]
+    if not isinstance(name, str):
+        raise ConfigError(
+            f"{where} has the name {name!r}, which must be text — a numeric-looking "
+            f"name needs quoting (name: \"{name}\")"
+        )
+    if not name.strip():
+        raise ConfigError(f"{where} has an empty 'name', and a name can't be blank")
+    if name != name.strip():
+        raise ConfigError(
+            f"{where} has the name {name!r}, which starts or ends with a space — "
+            f"remove it"
+        )
+    if any(unicodedata.category(c) == "Cc" for c in name):
+        raise ConfigError(
+            f"{where} has the name {name!r}, which contains a control character, "
+            f"such as a line break or a tab"
+        )
+    if len(name) > MAX_MONITOR_NAME_LENGTH:
+        raise ConfigError(
+            f"{where} has a name of {len(name)} characters, but the longest "
+            f"allowed is {MAX_MONITOR_NAME_LENGTH}"
+        )
+    if name.lower() in seen_names:
+        raise ConfigError(
+            f"Duplicate push alert name {name!r}. Names must be unique, ignoring "
+            f"capitalization"
+        )
+    seen_names.add(name.lower())
 
 
 # --------------------------------------------------------------------------------------
@@ -2249,6 +2844,7 @@ def _validate_push_alert_channels(alerts_cfg: dict) -> None:
             f"'alerts.push_alerts' must be a list of channels, got "
             f"{type(channels).__name__} — check alerts.yaml"
         )
+    seen_names: set[str] = set()
     for i, channel in enumerate(channels):
         if not isinstance(channel, dict):
             raise ConfigError(
@@ -2271,13 +2867,14 @@ def _validate_push_alert_channels(alerts_cfg: dict) -> None:
                 f"expected one of: "
                 f"{', '.join(sorted(_REQUIRED_CHANNEL_FIELDS))}"
             )
+        _validate_push_alert_name(i, channel, seen_names)
         missing = [
             f for f in _REQUIRED_CHANNEL_FIELDS[ctype] if not channel.get(f)
         ]
         if missing:
             where_to_set = (
                 f"put {', '.join(m for m in missing if m in PUSH_SECRET_KEYS[ctype])} "
-                f"in {CREDENTIALS_FILE} and name that credential with "
+                f"in {CREDENTIALS_DIR} and name that credential with "
                 f"'credentials'"
                 if any(m in PUSH_SECRET_KEYS[ctype] for m in missing) else
                 "set them in alerts.yaml"
@@ -2288,6 +2885,7 @@ def _validate_push_alert_channels(alerts_cfg: dict) -> None:
             )
         _validate_push_alert_url(i, ctype, channel)
         if ctype == "ntfy":
+            _refuse_login_in_ntfy_url(i, channel)
             _validate_ntfy_priority(i, channel)
         if ctype == "callmebot":
             _validate_callmebot_channel(i, channel)
@@ -2652,6 +3250,38 @@ def _validate_timezone(tz_name) -> None:
 
 
 # --------------------------------------------------------------------------------------
+def configured_monitor_names(path: str = "config/monitors.yaml") -> list[str] | None:
+    """The monitor names written in monitors.yaml, in the order they are listed,
+    without checking the monitors.
+
+    None when they can't be trusted, with the reason logged: the file can't be read or
+    is too large, a key is written twice in one mapping, it has a heading other than
+    `monitors:`, or an entry's name is missing, not valid, or used by another entry.
+    """
+    try:
+        if not Path(path).exists():
+            raise ConfigError("monitors.yaml is missing")
+        # An empty file, or `monitors:` with nothing under it, names no monitors.
+        data = _load_yaml_file(Path(path), {})
+        if set(data) - {"monitors"}:
+            raise ConfigError("monitors.yaml may only have the heading `monitors:`")
+        monitors = data.get("monitors")
+        if monitors is None:
+            monitors = []
+        if not isinstance(monitors, list) or not all(
+            isinstance(monitor, dict) for monitor in monitors
+        ):
+            raise ConfigError("`monitors:` in monitors.yaml must be a list of monitors")
+        names: set = set()
+        for monitor in monitors:
+            _validate_monitor_name(monitor.get("name"), names)
+        return [monitor["name"] for monitor in monitors]
+    except ConfigError as e:
+        # The "reload" topic ends this once the configuration loads.
+        logger.error("Configuration error: %s", e, extra={"topic": "reload"})
+        return None
+
+
 # The last successfully loaded config for each path, with the signature of the
 # files and environment it was built from. Reading and validating the files
 # takes a fraction of a second at a thousand monitors, and the dashboard asks
@@ -2676,10 +3306,38 @@ def _config_signature(path: str) -> tuple:
     digests: list[bytes | None] = []
     for file in files:
         try:
-            digests.append(hashlib.sha256(file.read_bytes()).digest())
+            with file.open("rb") as handle:
+                digests.append(hashlib.sha256(handle.read(YAML_MAX_BYTES + 1)).digest())
         except OSError:
             digests.append(None)
-    return (tuple(digests), tuple(sorted(os.environ.items())))
+    return (
+        tuple(digests), _credentials_folder_signature(base_dir),
+        tuple(sorted(os.environ.items())),
+    )
+
+
+def _credentials_folder_signature(base_dir: Path) -> tuple:
+    """A digest of every file name in credentials.d and of what each one holds, so
+    adding, renaming, removing, or changing a credential is picked up."""
+    folder = base_dir / CREDENTIALS_DIR
+    try:
+        names = sorted(entry.name for entry in folder.iterdir())
+    except OSError:
+        return ()
+    digests: list[tuple[str, bytes | None]] = []
+    for name in names:
+        try:
+            if not stat.S_ISREG((folder / name).stat().st_mode):
+                # Not read, because opening a named pipe waits for a writer. The
+                # loader reports it as an error.
+                digests.append((name, None))
+                continue
+            with (folder / name).open("rb") as handle:
+                content = handle.read(CREDENTIAL_MAX_BYTES + 1)
+            digests.append((name, hashlib.sha256(content).digest()))
+        except OSError:
+            digests.append((name, None))
+    return tuple(digests)
 
 
 def load_config(path: str = "config.yaml") -> dict:
@@ -2738,9 +3396,9 @@ def _read_config(path: str) -> dict:
     config["tags"] = _section_or_default(raw_tags, "tags", [])
     config["maintenance"] = _section_or_default(raw_maintenance, "maintenance", [])
 
-    # credentials.ini is kept out of config["monitors"], so a password is
-    # never part of a monitor's own settings.
-    config["credentials"] = _load_credentials_file(base_dir / CREDENTIALS_FILE)
+    # A password is never part of a monitor's own settings. A url kept in a
+    # credential is copied into them, and config["secret_urls"] names those monitors.
+    config["credentials"] = _load_credentials(base_dir)
 
     # A number written in quotes is text, even for fields that must be numeric
     # (check_interval_minutes, retention_days, etc.) — coerce and validate
@@ -2755,6 +3413,9 @@ def _read_config(path: str) -> dict:
     _validate_retention_rules(config)
     _validate_decimal_fields(config)
 
+    config["secret_urls"] = _fill_secret_urls(
+        config["monitors"], config["credentials"]
+    )
     _validate_monitors_config(config["monitors"], config["global"]["timeout"])
     for monitor in config["monitors"]:
         _validate_monitor_credentials(monitor, config["credentials"])
@@ -2765,6 +3426,7 @@ def _read_config(path: str) -> dict:
         config["alerts"].setdefault("email", {}), config["credentials"]
     )
     _warn_unused_credentials(config, used_by_alerts)
+    config["warning_topics"] = _config_warning_topics(config, used_by_alerts)
 
     # Tags are not case sensitive: lowercase them all, then validate against
     # tags.yaml
@@ -2894,6 +3556,7 @@ def _validate_theme_value(section: str, key: str, value, defaults: dict):
         logger.warning(
             "Theme value '%s' = %r is not a recognized border style, "
             "using default", label, value,
+            extra={"topic": f"theme:value:{label}"},
         )
         return defaults[section][key]
 
@@ -2902,6 +3565,7 @@ def _validate_theme_value(section: str, key: str, value, defaults: dict):
     logger.warning(
         "Theme value '%s' = %r is not a valid hex/rgb()/named color, "
         "using default", label, value,
+        extra={"topic": f"theme:value:{label}"},
     )
     return defaults[section][key]
 
@@ -2918,6 +3582,7 @@ def _sanitize_theme(merged: dict, defaults: dict) -> dict:
             logger.warning(
                 "Theme section '%s' must be a mapping of settings, got %s, "
                 "using defaults", section, type(merged_section).__name__,
+                extra={"topic": f"theme:value:{section}"},
             )
             merged_section = {}
         for key in fields:
@@ -2953,7 +3618,12 @@ def _warn_unknown_theme_settings(raw: dict) -> None:
     does not have. It is only a warning, not an error as in the other files,
     because a bad value in the theme falls back to its default and a typo
     here should not stop monitoring."""
-    for section, key in _unknown_theme_names(raw):
+    unknown = _unknown_theme_names(raw)
+    warning_log.recent.keep(
+        "theme:unknown:", {f"theme:unknown:{s}:{k}" for s, k in unknown}
+    )
+    _THEME_UNKNOWN_WARNED.intersection_update(unknown)
+    for section, key in unknown:
         if (section, key) in _THEME_UNKNOWN_WARNED:
             continue
         _THEME_UNKNOWN_WARNED.add((section, key))
@@ -2961,11 +3631,13 @@ def _warn_unknown_theme_settings(raw: dict) -> None:
             logger.warning(
                 "theme.yaml has an unknown section '%s', which is ignored "
                 "(the sections are: %s)", section, ", ".join(THEME_DEFAULTS),
+                extra={"topic": f"theme:unknown:{section}:{key}"},
             )
         else:
             logger.warning(
                 "theme.yaml has an unknown setting '%s' under '%s:', "
                 "which is ignored", key, section,
+                extra={"topic": f"theme:unknown:{section}:{key}"},
             )
 
 
@@ -2973,7 +3645,44 @@ def _warn_unknown_theme_settings(raw: dict) -> None:
 _THEME_MISSING_LOGGED: set[str] = set()
 
 
+def _unreadable_theme() -> dict:
+    """The default theme, for a theme.yaml that can't be used. None of its names are
+    in effect, so no warning about an unknown one is still true."""
+    _warn_unknown_theme_settings({})
+    return copy.deepcopy(THEME_DEFAULTS)
+
+
 def load_theme(path: str = "theme.yaml") -> dict:
+    """Read theme.yaml with _read_theme(), and remove the /api/warnings entries about
+    its values that it no longer logs."""
+    mark = warning_log.recent.mark()
+    _THEME_STAMPS[path] = _file_stamp(path)
+    theme = _read_theme(path)
+    warning_log.recent.drop_stale("theme:value:", mark, prefix=True)
+    return theme
+
+
+# --------------------------------------------------------------------------------------
+def _file_stamp(path: str) -> tuple:
+    """What changes when a file is written or replaced."""
+    try:
+        found = os.stat(path)
+    except OSError:
+        return ()
+    return (found.st_mtime_ns, found.st_ctime_ns, found.st_size, found.st_ino)
+
+
+# The stamp of each theme file when load_theme() last read it.
+_THEME_STAMPS: dict[str, tuple] = {}
+
+
+def theme_changed(path: str) -> bool:
+    """Whether the theme file has changed since load_theme() last read it."""
+    return _THEME_STAMPS.get(path) != _file_stamp(path)
+
+
+# --------------------------------------------------------------------------------------
+def _read_theme(path: str) -> dict:
     """Load theme.yaml, merge with defaults, return theme dict.
 
     If the file is missing or invalid, returns the hardcoded defaults
@@ -2986,16 +3695,30 @@ def load_theme(path: str = "theme.yaml") -> dict:
         # warning is written once until the file appears again.
         if path not in _THEME_MISSING_LOGGED:
             _THEME_MISSING_LOGGED.add(path)
-            logger.warning("Theme file not found: %s, using defaults", path)
-        return copy.deepcopy(THEME_DEFAULTS)
+            logger.warning(
+                "Theme file not found: %s, using defaults", path,
+                extra={"topic": "theme:missing"},
+            )
+        return _unreadable_theme()
     _THEME_MISSING_LOGGED.discard(path)
+    warning_log.recent.resolve("theme:missing")
 
     try:
-        with open(theme_path) as f:
-            raw = yaml.safe_load(f)
+        with open(theme_path, "rb") as f:
+            data = f.read(YAML_MAX_BYTES + 1)
+        if len(data) > YAML_MAX_BYTES:
+            logger.warning(
+                "Theme file %s is larger than %d KB, using defaults",
+                path, YAML_MAX_BYTES // 1024, extra={"topic": "theme:value:file"},
+            )
+            return _unreadable_theme()
+        raw = _parse_yaml(data, theme_path, _SafeValueLoader)
     except yaml.YAMLError as e:
-        logger.warning("Invalid YAML in theme file %s: %s, using defaults", path, e)
-        return copy.deepcopy(THEME_DEFAULTS)
+        logger.warning(
+            "Invalid YAML in theme file %s: %s, using defaults", path, _yaml_problem(e),
+            extra={"topic": "theme:value:file"},
+        )
+        return _unreadable_theme()
     except OSError as e:
         # "Missing or invalid" has to include unreadable, not just
         # unparseable -- theme.yaml existing as a directory (Docker
@@ -3004,8 +3727,11 @@ def load_theme(path: str = "theme.yaml") -> dict:
         # _render_config_error(), i.e. the handler for a config that has
         # already failed, so letting anything escape here 500s the very
         # page meant to explain the problem.
-        logger.warning("Could not read theme file %s: %s, using defaults", path, e)
-        return copy.deepcopy(THEME_DEFAULTS)
+        logger.warning(
+            "Could not read theme file %s: %s, using defaults", path, e,
+            extra={"topic": "theme:value:file"},
+        )
+        return _unreadable_theme()
 
     if raw is None:
         raw = {}
@@ -3016,8 +3742,9 @@ def load_theme(path: str = "theme.yaml") -> dict:
         logger.warning(
             "Theme file %s must be a mapping at its top level, got %s — "
             "using defaults", path, type(raw).__name__,
+            extra={"topic": "theme:value:file"},
         )
-        return copy.deepcopy(THEME_DEFAULTS)
+        return _unreadable_theme()
 
     _warn_unknown_theme_settings(raw)
     merged = _deep_merge(THEME_DEFAULTS, raw)
@@ -3043,5 +3770,6 @@ def get_display_tz(config: dict) -> ZoneInfo:
         # never be what turns a dashboard render into a 500.
         logger.warning(
             "Timezone %r unusable, falling back to UTC", tz_name,
+            extra={"topic": "reread:timezone"},
         )
         return ZoneInfo("UTC")

@@ -59,7 +59,11 @@
         <h1>&#9888;&#65039; {% trans %}Configuration Error{% endtrans %}</h1>
         <div class="config-error-message">{{ error_message }}</div>
         <p class="config-error-hint">
+            {% if startup_problem %}
+            {% trans %}This setting is read when the container starts. After you fix it, recreate the container.{% endtrans %}
+            {% else %}
             {% trans %}This page can't load until the configuration is fixed. Once it is, it will recover automatically on the next request — no restart needed.{% endtrans %}
+            {% endif %}
         </p>
     </div>
 </body>

@@ -6,9 +6,9 @@
 #
 msgid ""
 msgstr ""
-"Project-Id-Version: Uptime Herald 1.0.3\n"
+"Project-Id-Version: Uptime Herald 1.0.4\n"
 "Report-Msgid-Bugs-To: admin@uptimeherald.org\n"
-"POT-Creation-Date: 2026-12-20 19:21+0000\n"
+"POT-Creation-Date: 2026-12-22 06:09+0000\n"
 "PO-Revision-Date: 2026-07-08 21:01-0500\n"
 "Last-Translator: Uptime Herald Authors <admin@uptimeherald.org>\n"
 "Language: en\n"
@@ -17,40 +17,40 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=utf-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"Generated-By: Babel 2.17.0\n"
+"Generated-By: Babel 2.18.0\n"
 
-#: src/alerts.py:54 src/alerts.py:128 src/alerts.py:353 src/alerts.py:477
+#: src/alerts.py:121 src/alerts.py:219 src/alerts.py:468 src/alerts.py:587
 msgid "is UP"
 msgstr ""
 
-#: src/alerts.py:59 src/alerts.py:136 src/alerts.py:360 src/alerts.py:483
+#: src/alerts.py:126 src/alerts.py:227 src/alerts.py:475 src/alerts.py:593
 msgid "is DOWN"
 msgstr ""
 
-#: src/alerts.py:64 src/alerts.py:133 src/alerts.py:141 src/alerts.py:363
-#: src/alerts.py:487
+#: src/alerts.py:133 src/alerts.py:224 src/alerts.py:232 src/alerts.py:478
+#: src/alerts.py:597
 msgid "Latency:"
 msgstr ""
 
-#: src/alerts.py:131
+#: src/alerts.py:222
 #, python-brace-format
 msgid "Monitor '{name}' has recovered."
 msgstr ""
 
-#: src/alerts.py:138
+#: src/alerts.py:229
 #, python-brace-format
 msgid "Monitor '{name}' is DOWN."
 msgstr ""
 
-#: src/alerts.py:140 src/alerts.py:361 src/alerts.py:485
+#: src/alerts.py:231 src/alerts.py:476 src/alerts.py:595
 msgid "Error:"
 msgstr ""
 
-#: src/alerts.py:140 src/alerts.py:361
+#: src/alerts.py:231 src/alerts.py:476
 msgid "Unknown"
 msgstr ""
 
-#: src/alerts.py:354
+#: src/alerts.py:469
 msgid "Recovered"
 msgstr ""
 
@@ -159,7 +159,36 @@ msgstr ""
 msgid "Details"
 msgstr ""
 
-#: src/system_notice.py:65
+#: src/main.py:1011
+msgid "The configuration is valid again"
+msgstr ""
+
+#: src/main.py:1013
+msgid ""
+"The configuration loads without errors again, and Uptime Herald is using "
+"it."
+msgstr ""
+
+#: src/main.py:1021
+msgid "The configuration has an error"
+msgstr ""
+
+#: src/main.py:1025
+msgid ""
+"An unexpected error stopped the configuration from loading. The container"
+" logs say what it was."
+msgstr ""
+
+#: src/main.py:1030
+#, python-brace-format
+msgid ""
+"{detail}\n"
+"Uptime Herald keeps using the configuration that last loaded. It reads "
+"the files again every minute, so the error clears within a minute of the "
+"fix."
+msgstr ""
+
+#: src/system_notice.py:77
 msgid "[Uptime Herald Notice]"
 msgstr ""
 
@@ -167,7 +196,13 @@ msgstr ""
 msgid "Configuration Error"
 msgstr ""
 
-#: src/templates/config_error.html:62
+#: src/templates/config_error.html:63
+msgid ""
+"This setting is read when the container starts. After you fix it, "
+"recreate the container."
+msgstr ""
+
+#: src/templates/config_error.html:65
 msgid ""
 "This page can't load until the configuration is fixed. Once it is, it "
 "will recover automatically on the next request — no restart needed."
@@ -320,3 +355,66 @@ msgstr[1] ""
 #~ msgid "TOTAL"
 #~ msgstr ""
 
+#: src/system_notice.py
+msgid "An alert channel is failing"
+msgstr ""
+
+#: src/alerts.py
+#, python-brace-format
+msgid "The email alert could not be sent: {reason}"
+msgstr ""
+
+#: src/alerts.py
+#, python-brace-format
+msgid "Push alert '{name}' ({type}) could not be sent: {reason}"
+msgstr ""
+
+#: src/alerts.py
+msgid "the server refused the login"
+msgstr ""
+
+#: src/alerts.py
+msgid "the server refused the recipients"
+msgstr ""
+
+#: src/alerts.py
+msgid "it did not answer in time"
+msgstr ""
+
+#: src/alerts.py
+msgid "its certificate was not accepted"
+msgstr ""
+
+#: src/alerts.py
+msgid "the secure connection failed"
+msgstr ""
+
+#: src/alerts.py
+msgid "its address could not be found"
+msgstr ""
+
+#: src/alerts.py
+msgid "the connection was refused"
+msgstr ""
+
+#: src/alerts.py
+msgid "it could not be reached"
+msgstr ""
+
+#: src/alerts.py
+msgid "see the container logs"
+msgstr ""
+
+#: src/alerts.py
+msgid "the server refused it"
+msgstr ""
+
+#: src/alerts.py
+#, python-brace-format
+msgid "Push alert '{name}' ({type}) was refused with status code {status}. The error message from the service is {error}."
+msgstr ""
+
+#: src/alerts.py
+#, python-brace-format
+msgid "Push alert '{name}' ({type}) was refused with status code {status}. The error message from the service is available in the Uptime Herald container logs."
+msgstr ""

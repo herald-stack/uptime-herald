@@ -10,7 +10,9 @@ from pathlib import Path
 
 import pytest
 
-from src.config import ConfigError, load_config, load_theme
+from src.config import configured_monitor_names
+
+from src.config import ConfigError, _fill_secret_urls, load_config, load_theme
 
 # --- Split config tests ---------------------------------------------------------------
 
@@ -52,7 +54,7 @@ def test_split_config_loads_alerts_from_separate_file(tmp_path):
                         ],
                     },
                     "push_alerts": [
-                        {"type": "generic", "url": "http://example.com", "monitors": "all"},
+                        {"name": "Alert 1", "type": "generic", "url": "http://example.com", "monitors": "all"},
                     ],
                 }
             },
@@ -165,7 +167,7 @@ def test_tag_validation_rejects_unknown_tag_on_alert_channel(tmp_path):
     with open(config_path, "w") as f:
         yaml.dump({"global": {}}, f)
     with open(tmp_path / "alerts.yaml", "w") as f:
-        yaml.dump({"alerts": {"push_alerts": [{"type": "generic", "url": "http://x.com", "tags": ["unknown-tag"]}]}}, f)
+        yaml.dump({"alerts": {"push_alerts": [{"name": "Alert 2", "type": "generic", "url": "http://x.com", "tags": ["unknown-tag"]}]}}, f)
     with open(tmp_path / "tags.yaml", "w") as f:
         yaml.dump({"tags": ["external"]}, f)
     with pytest.raises(ConfigError, match="unknown-tag"):
@@ -198,7 +200,7 @@ def test_tag_validation_passes_with_valid_tags(tmp_path):
     with open(tmp_path / "monitors.yaml", "w") as f:
         yaml.dump({"monitors": [{"name": "T", "type": "http", "url": "http://x.com", "tags": ["external"]}]}, f)
     with open(tmp_path / "alerts.yaml", "w") as f:
-        yaml.dump({"alerts": {"push_alerts": [{"type": "generic", "url": "http://x.com", "tags": ["external"]}]}}, f)
+        yaml.dump({"alerts": {"push_alerts": [{"name": "Alert 3", "type": "generic", "url": "http://x.com", "tags": ["external"]}]}}, f)
     with open(tmp_path / "tags.yaml", "w") as f:
         yaml.dump({"tags": ["external"]}, f)
     config = load_config(str(config_path))
@@ -250,7 +252,7 @@ def test_tags_are_not_case_sensitive(tmp_path):
     with open(tmp_path / "alerts.yaml", "w") as f:
         yaml.dump({"alerts": {
             "email": {"recipients": [{"to": ["a@example.com"], "enabled": False, "tags": ["Critical"]}]},
-            "push_alerts": [{"type": "generic", "url": "http://x.com", "tags": ["cRiTiCaL"]}],
+            "push_alerts": [{"name": "Alert 4", "type": "generic", "url": "http://x.com", "tags": ["cRiTiCaL"]}],
         }}, f)
     with open(tmp_path / "maintenance.yaml", "w") as f:
         yaml.dump({"maintenance": [{
@@ -353,7 +355,7 @@ def test_tag_names_are_checked_on_alerts_and_maintenance_too(tmp_path):
     with pytest.raises(ConfigError, match=r"Email alert recipients\[0\] has the tag 'a,b'"):
         load_config(str(config_path))
     with open(tmp_path / "alerts.yaml", "w") as f:
-        yaml.dump({"alerts": {"push_alerts": [{"type": "generic", "url": "http://x.com", "tags": ["a b"]}]}}, f)
+        yaml.dump({"alerts": {"push_alerts": [{"name": "Alert 5", "type": "generic", "url": "http://x.com", "tags": ["a b"]}]}}, f)
     with pytest.raises(ConfigError, match=r"Alert channel 'generic' has the tag 'a b'"):
         load_config(str(config_path))
     (tmp_path / "alerts.yaml").unlink()
@@ -395,7 +397,7 @@ def _load_tree(tmp_path, monitors=None, tags=None, alerts=None, maintenance=None
     return load_config(str(config_path))
 
 
-_PUSH = {"type": "generic", "url": "http://x.com"}
+_PUSH = {"name": "Alert 6", "type": "generic", "url": "http://x.com"}
 # An email recipients entry that is turned off (it still needs a `to`).
 _OFF_GROUP = {"to": ["a@example.com"], "enabled": False}
 
@@ -1754,7 +1756,7 @@ def test_monitor_verify_ssl_rejects_other_values(tmp_path):
 def test_push_alert_enabled_text_false_is_converted(tmp_path):
     (tmp_path / "config.yaml").write_text("global:\n  stats_period_days: 90\n")
     (tmp_path / "alerts.yaml").write_text(
-        'alerts:\n  push_alerts:\n    - type: generic\n      url: "https://x"\n'
+        'alerts:\n  push_alerts:\n    - name: Alert 1\n      type: generic\n      url: "https://x"\n'
         '      enabled: "false"\n'
     )
     config = load_config(str(tmp_path / "config.yaml"))
@@ -1764,7 +1766,7 @@ def test_push_alert_enabled_text_false_is_converted(tmp_path):
 def test_push_alert_enabled_rejects_other_values(tmp_path):
     (tmp_path / "config.yaml").write_text("global:\n  stats_period_days: 90\n")
     (tmp_path / "alerts.yaml").write_text(
-        'alerts:\n  push_alerts:\n    - type: generic\n      url: "https://x"\n'
+        'alerts:\n  push_alerts:\n    - name: Alert 1\n      type: generic\n      url: "https://x"\n'
         "      enabled: maybe\n"
     )
     with pytest.raises(ConfigError, match=r"push_alerts\[0\]\.enabled.*true or false"):
@@ -2113,7 +2115,7 @@ def test_smtp_login_left_in_the_environment_is_an_error(
     monkeypatch.setenv(variable, "secret-env-value")
     with pytest.raises(ConfigError, match=f"{variable} is set in the environment") as e:
         _email_login_from(tmp_path, _EMAIL_OFF)
-    assert "credentials.ini" in str(e.value)
+    assert "credentials.d" in str(e.value)
     assert "secret-env-value" not in str(e.value)
 
 
@@ -2170,7 +2172,7 @@ def test_smtp_login_in_the_yaml_is_rejected(tmp_path, name, hint):
     A value left in the file is an error that says so."""
     yaml_text = _EMAIL_OFF + f'    {name}: "from-yaml"\n'
     with pytest.raises(
-        ConfigError, match=f"'{name}' — use {hint} in a credential in credentials.ini"
+        ConfigError, match=f"'{name}' — use {hint} in a credential in credentials.d"
     ):
         _email_login_from(tmp_path, yaml_text)
 
@@ -2219,7 +2221,7 @@ def test_no_credentials_file_is_fine_when_no_monitor_needs_one(tmp_path):
 
 def test_a_monitor_naming_a_credential_that_does_not_exist_is_rejected(tmp_path):
     monitors = _CRED_MONITOR.replace("wiki-login", "nope")
-    with pytest.raises(ConfigError, match=r"m1.*credentials 'nope'.*credentials.ini"):
+    with pytest.raises(ConfigError, match=r"m1.*credentials 'nope'.*credentials.d or credentials.ini"):
         load_config(_credentials_config(tmp_path, _GOOD_CREDENTIAL, monitors))
 
 
@@ -2389,7 +2391,7 @@ def test_a_credential_no_monitor_uses_is_warned_about_once(tmp_path, caplog):
         load_config(path)   # the config is re-read constantly; warn only once
     warnings = [r for r in caplog.records if "not used by any monitor" in r.getMessage()]
     assert len(warnings) == 1
-    assert "[spare]" in warnings[0].getMessage()
+    assert "'spare'" in warnings[0].getMessage()
     assert "spare-user" not in warnings[0].getMessage()
     assert "spare-pass" not in warnings[0].getMessage()
 
@@ -2508,44 +2510,46 @@ def test_a_url_error_does_not_repeat_the_url(tmp_path):
     ({"type": "telgram", "bot_token": "t", "chat_id": "1"}, "unknown type"),
     ({"type": "discrod", "url": "https://x"}, "unknown type"),
     ({"url": "https://x"}, "missing the required 'type'"),
-    ({"type": "slack", "url": "not a url"}, "url that is not valid"),
-    ({"type": "generic", "url": "ftp://example.com/hook"}, "must start with http"),
-    ({"type": "discord", "url": "https://example.com/hook with space"}, "space or control"),
-    ({"type": "ntfy", "url": "https://"}, "url that is not valid"),
-    ({"type": "slack", "url": 5}, "must start with http"),
-    ({"type": "ntfy", "url": "https://ntfy.sh/t", "priority": 5}, "invalid priority 5"),
-    ({"type": "ntfy", "url": "https://ntfy.sh/t", "priority": "High"}, "invalid priority 'High'"),
-    ({"type": "ntfy", "url": "https://ntfy.sh/t", "priority": "5"}, "invalid priority '5'"),
-    ({"type": "ntfy", "url": "https://ntfy.sh/t", "priority": "urgent"}, "invalid priority 'urgent'"),
-    ({"type": "ntfy", "url": "https://ntfy.sh/t", "priority": None}, "invalid priority None"),
+    ({"name": "Alert 7", "type": "slack", "url": "not a url"}, "url that is not valid"),
+    ({"name": "Alert 8", "type": "generic", "url": "ftp://example.com/hook"}, "must start with http"),
+    ({"name": "Alert 9", "type": "discord", "url": "https://example.com/hook with space"}, "space or control"),
+    ({"name": "Alert 10", "type": "ntfy", "url": "https://"}, "url that is not valid"),
+    ({"name": "Alert 11", "type": "slack", "url": 5}, "must start with http"),
+    ({"name": "Alert 12", "type": "ntfy", "url": "https://ntfy.sh/t", "priority": 5}, "invalid priority 5"),
+    ({"name": "Alert 13", "type": "ntfy", "url": "https://ntfy.sh/t", "priority": "High"}, "invalid priority 'High'"),
+    ({"name": "Alert 14", "type": "ntfy", "url": "https://ntfy.sh/t", "priority": "5"}, "invalid priority '5'"),
+    ({"name": "Alert 15", "type": "ntfy", "url": "https://ntfy.sh/t", "priority": "urgent"}, "invalid priority 'urgent'"),
+    ({"name": "Alert 16", "type": "ntfy", "url": "https://ntfy.sh/t", "priority": None}, "invalid priority None"),
     ({"typ": "slack", "url": "https://x"}, "unknown setting 'typ' — did you mean 'type'"),
-    ({"type": "ntfy"}, "missing required field"),
-    ({"type": "telegram", "bot_token": "t"}, "missing required field"),
-    ({"type": "callmebot", "phone": "+15551234567", "api_key": "k"},
+    ({"name": "Alert 17", "type": "ntfy"}, "missing required field"),
+    ({"name": "Alert login", "type": "ntfy", "url": "https://u:p@ntfy.sh/t"},
+     "username or password in its url"),
+    ({"name": "Alert 18", "type": "telegram", "bot_token": "t"}, "missing required field"),
+    ({"name": "Alert 19", "type": "callmebot", "phone": "+15551234567", "api_key": "k"},
         "missing required field.*channel"),
-    ({"type": "callmebot", "phone": "+15551234567", "api_key": "k", "channel": "whatsap"},
+    ({"name": "Alert 20", "type": "callmebot", "phone": "+15551234567", "api_key": "k", "channel": "whatsap"},
      "invalid channel 'whatsap'"),
-    ({"type": "callmebot", "phone": "+15551234567", "api_key": "k", "channel": "WhatsApp"},
+    ({"name": "Alert 21", "type": "callmebot", "phone": "+15551234567", "api_key": "k", "channel": "WhatsApp"},
      "invalid channel 'WhatsApp'"),
-    ({"type": "callmebot", "phone": "+15551234567", "api_key": "k", "channel": "a/b?c=d"},
+    ({"name": "Alert 22", "type": "callmebot", "phone": "+15551234567", "api_key": "k", "channel": "a/b?c=d"},
      "invalid channel 'a/b\\?c=d'"),
-    ({"type": "callmebot", "phone": "+15551234567", "api_key": "k", "channel": ""},
+    ({"name": "Alert 23", "type": "callmebot", "phone": "+15551234567", "api_key": "k", "channel": ""},
      "invalid channel ''"),
-    ({"type": "callmebot", "phone": "+15551234567", "api_key": "k", "channel": 5},
+    ({"name": "Alert 24", "type": "callmebot", "phone": "+15551234567", "api_key": "k", "channel": 5},
      "invalid channel 5"),
-    ({"type": "callmebot", "phone": "+15551234567", "api_key": "k", "channel": None},
+    ({"name": "Alert 25", "type": "callmebot", "phone": "+15551234567", "api_key": "k", "channel": None},
      "invalid channel None"),
-    ({"type": "callmebot", "api_key": "k", "channel": "whatsapp"},
+    ({"name": "Alert 26", "type": "callmebot", "api_key": "k", "channel": "whatsapp"},
      "channel 'whatsapp'\\) is missing required field\\(s\\): phone"),
-    ({"type": "callmebot", "phone": "+15551234567", "channel": "whatsapp"},
+    ({"name": "Alert 27", "type": "callmebot", "phone": "+15551234567", "channel": "whatsapp"},
      "channel 'whatsapp'\\) is missing required field\\(s\\): api_key"),
-    ({"type": "callmebot", "api_key": "k", "channel": "signal"},
+    ({"name": "Alert 28", "type": "callmebot", "api_key": "k", "channel": "signal"},
      "channel 'signal'\\) is missing required field\\(s\\): phone"),
-    ({"type": "callmebot", "phone": "+15551234567", "channel": "signal"},
+    ({"name": "Alert 29", "type": "callmebot", "phone": "+15551234567", "channel": "signal"},
      "channel 'signal'\\) is missing required field\\(s\\): api_key"),
-    ({"type": "callmebot", "channel": "facebook"},
+    ({"name": "Alert 30", "type": "callmebot", "channel": "facebook"},
      "channel 'facebook'\\) is missing required field\\(s\\): api_key"),
-    ({"type": "callmebot", "channel": ["whatsapp"], "phone": "+15551234567", "api_key": "k"},
+    ({"name": "Alert 31", "type": "callmebot", "channel": ["whatsapp"], "phone": "+15551234567", "api_key": "k"},
      "invalid channel"),
 ])
 def test_bad_push_alert_channel_is_rejected(tmp_path, channel, expected):
@@ -2554,6 +2558,7 @@ def test_bad_push_alert_channel_is_rejected(tmp_path, channel, expected):
     while still advancing the cooldown, so it would never be retried."""
     import yaml
     config_path = _minimal_config(tmp_path)
+    channel = {"name": "Alert", **channel}
     (tmp_path / "alerts.yaml").write_text(
         yaml.dump({"alerts": {"push_alerts": [channel]}})
     )
@@ -2562,18 +2567,18 @@ def test_bad_push_alert_channel_is_rejected(tmp_path, channel, expected):
 
 
 @pytest.mark.parametrize("channel", [
-    {"type": "telegram", "bot_token": "1:a", "chat_id": "1"},
-    {"type": "ntfy", "url": "https://ntfy.sh/topic"},
-    {"type": "ntfy", "url": "https://ntfy.sh/topic", "priority": "min"},
-    {"type": "ntfy", "url": "https://ntfy.sh/topic", "priority": "max"},
-    {"type": "callmebot", "phone": "+15551234567", "api_key": "k", "channel": "whatsapp"},
-    {"type": "callmebot", "phone": "+15551234567", "api_key": "k", "channel": "signal"},
-    {"type": "callmebot", "api_key": "k", "channel": "facebook"},
-    {"type": "rocketchat", "url": "https://x"},
-    {"type": "rocket.chat", "url": "https://x"},
-    {"type": "generic", "url": "https://x"},
-    {"type": "slack", "url": "https://hooks.slack.com/services/T000/B000/XXXX"},
-    {"type": "discord", "url": "http://discord.lan:8080/api/webhooks/1/abc?wait=true"},
+    {"name": "Alert 32", "type": "telegram", "bot_token": "1:a", "chat_id": "1"},
+    {"name": "Alert 33", "type": "ntfy", "url": "https://ntfy.sh/topic"},
+    {"name": "Alert 34", "type": "ntfy", "url": "https://ntfy.sh/topic", "priority": "min"},
+    {"name": "Alert 35", "type": "ntfy", "url": "https://ntfy.sh/topic", "priority": "max"},
+    {"name": "Alert 36", "type": "callmebot", "phone": "+15551234567", "api_key": "k", "channel": "whatsapp"},
+    {"name": "Alert 37", "type": "callmebot", "phone": "+15551234567", "api_key": "k", "channel": "signal"},
+    {"name": "Alert 38", "type": "callmebot", "api_key": "k", "channel": "facebook"},
+    {"name": "Alert 39", "type": "rocketchat", "url": "https://x"},
+    {"name": "Alert 40", "type": "rocket.chat", "url": "https://x"},
+    {"name": "Alert 41", "type": "generic", "url": "https://x"},
+    {"name": "Alert 42", "type": "slack", "url": "https://hooks.slack.com/services/T000/B000/XXXX"},
+    {"name": "Alert 43", "type": "discord", "url": "http://discord.lan:8080/api/webhooks/1/abc?wait=true"},
 ])
 def test_valid_push_alert_channels_load(tmp_path, channel):
     import yaml
@@ -2591,7 +2596,7 @@ def _callmebot_load(tmp_path, **fields):
     import yaml
     config_path = _minimal_config(tmp_path)
     (tmp_path / "alerts.yaml").write_text(yaml.dump({"alerts": {"push_alerts": [
-        {"type": "callmebot", "monitors": "all", **fields},
+        {"name": "Alert 44", "type": "callmebot", "monitors": "all", **fields},
     ]}}))
     return load_config(str(config_path))
 
@@ -3031,3 +3036,137 @@ def test_a_config_with_an_error_is_reported_every_time_and_not_kept(tmp_path):
 
     (tmp_path / "config.yaml").write_text("global:\n  check_interval_minutes: 5\n")
     assert load_config(path)["global"]["check_interval_minutes"] == 5
+
+
+# --- The name of a push alert ---------------------------------------------------------
+
+
+def _alert_names_config(tmp_path, channels):
+    import yaml
+    config_path = _minimal_config(tmp_path)
+    (tmp_path / "alerts.yaml").write_text(
+        yaml.dump({"alerts": {"push_alerts": channels}})
+    )
+    return str(config_path)
+
+
+def _hook(**fields):
+    return {"type": "generic", "url": "http://example.com", "monitors": "all", **fields}
+
+
+@pytest.mark.parametrize("name, expected", [
+    (None, "missing the required 'name'"),
+    (5, "must be text"),
+    ("", "empty 'name'"),
+    ("   ", "empty 'name'"),
+    (" Team", "starts or ends with a space"),
+    ("Team ", "starts or ends with a space"),
+    ("Te\tam", "control character"),
+    ("x" * 256, "longest allowed is 255"),
+])
+def test_a_bad_push_alert_name_is_rejected(tmp_path, name, expected):
+    channel = _hook() if name is None else _hook(name=name)
+    with pytest.raises(ConfigError, match=expected):
+        load_config(_alert_names_config(tmp_path, [channel]))
+
+
+def test_push_alert_names_must_be_unique_ignoring_capitalization(tmp_path):
+    channels = [_hook(name="Team Discord"), _hook(name="team discord")]
+    with pytest.raises(ConfigError, match="Duplicate push alert name"):
+        load_config(_alert_names_config(tmp_path, channels))
+
+
+def test_push_alerts_with_different_names_are_accepted(tmp_path):
+    channels = [_hook(name="Team Discord"), _hook(name="Ops Slack")]
+    config = load_config(_alert_names_config(tmp_path, channels))
+    assert [c["name"] for c in config["alerts"]["push_alerts"]] == [
+        "Team Discord", "Ops Slack",
+    ]
+
+
+def test_a_name_of_255_characters_is_accepted(tmp_path):
+    load_config(_alert_names_config(tmp_path, [_hook(name="x" * 255)]))
+
+
+@pytest.mark.parametrize("content, expected", [
+    ("", []),
+    ("monitors:\n", []),
+    ("monitors:\n  - name: B\n  - name: A\n", ["B", "A"]),
+    ("monitor:\n  - name: Web\n", None),
+    ("monitors:\n  - name: A\nmonitors:\n  - name: B\n", None),
+    ("monitors: [\n", None),
+])
+def test_configured_monitor_names(tmp_path, content, expected):
+    path = tmp_path / "monitors.yaml"
+    path.write_text(content)
+    assert configured_monitor_names(str(path)) == expected
+
+
+@pytest.mark.parametrize("content", [
+    "monitors:\n  name: Web\n",
+    "monitors:\n  - nmae: Web\n  - name: B\n",
+    "monitors: Web\n",
+    "monitors: {}\n",
+    "monitors: false\n",
+])
+def test_configured_monitor_names_does_not_trust_a_broken_list(tmp_path, content):
+    path = tmp_path / "monitors.yaml"
+    path.write_text(content)
+    assert configured_monitor_names(str(path)) is None
+
+
+@pytest.mark.parametrize("name", ['"Web "', '""', "12"])
+def test_configured_monitor_names_does_not_trust_a_name_that_is_not_valid(
+    tmp_path, name
+):
+    path = tmp_path / "monitors.yaml"
+    path.write_text(f"monitors:\n  - name: {name}\n")
+    assert configured_monitor_names(str(path)) is None
+
+
+def test_configured_monitor_names_says_why_it_gives_up(tmp_path, caplog):
+    path = tmp_path / "monitors.yaml"
+    path.write_text("monitors:\n  - name: A\n  - name: A\n")
+    with caplog.at_level("ERROR"):
+        assert configured_monitor_names(str(path)) is None
+    assert "Configuration error" in caplog.text and "A" in caplog.text
+
+
+def test_configured_monitor_names_gives_the_lines_of_a_repeated_setting(
+    tmp_path, caplog
+):
+    path = tmp_path / "monitors.yaml"
+    path.write_text("monitors:\n  - name: A\n    url: x\n    url: y\n")
+    with caplog.at_level("ERROR"):
+        assert configured_monitor_names(str(path)) is None
+    assert "'url' more than once, on line 3 and line 4" in caplog.text
+
+
+def test_forget_warnings_keeps_only_what_is_still_listed(monkeypatch):
+    from src import config as config_module
+
+    monkeypatch.setattr(config_module, "_INI_DEPRECATION_WARNED", True)
+    monkeypatch.setattr(config_module, "_UNUSED_CREDENTIAL_WARNED", {"a", "b"})
+    monkeypatch.setattr(
+        config_module, "_PLAIN_HTTP_CREDENTIAL_WARNED", {("A", "u"), ("B", "u")}
+    )
+
+    config_module.forget_warnings({"config:unused:a", "config:plain:B"})
+
+    assert config_module._INI_DEPRECATION_WARNED is False
+    assert config_module._UNUSED_CREDENTIAL_WARNED == {"a"}
+    assert config_module._PLAIN_HTTP_CREDENTIAL_WARNED == {("B", "u")}
+
+
+@pytest.mark.parametrize("label", [2024, None, " "])
+def test_a_bad_label_is_reported_as_that_and_not_as_a_missing_url(label):
+    monitors = [{"name": "Hook", "type": "http", "credentials": label}]
+    with pytest.raises(ConfigError, match="expected the label of"):
+        _fill_secret_urls(monitors, {})
+
+
+def test_a_password_written_with_a_colon_is_not_repeated(tmp_path):
+    path = _credentials_config(tmp_path, "[nas-login]\npassword: hunter2=x9\n")
+    with pytest.raises(ConfigError) as raised:
+        load_config(path)
+    assert "hunter2" not in str(raised.value)

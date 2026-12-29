@@ -383,10 +383,10 @@ def test_system_flag_on_a_disabled_channel_does_not_count():
 def test_system_flag_must_be_a_bool():
     with pytest.raises(ConfigError, match="system must be true or false"):
         _validate_push_alert_channels(
-            {"push_alerts": [{"type": "ntfy", "url": "http://a", "system": "no"}]}
+            {"push_alerts": [{"name": "A", "type": "ntfy", "url": "http://a", "system": "no"}]}
         )
     _validate_push_alert_channels(
-        {"push_alerts": [{"type": "ntfy", "url": "http://a", "system": True}]}
+        {"push_alerts": [{"name": "A", "type": "ntfy", "url": "http://a", "system": True}]}
     )
 
 
@@ -404,7 +404,7 @@ async def test_send_goes_to_every_target_and_counts_successes():
     assert sent == 2
     payloads = [c[1]["json"] for c in mock_post.call_args_list]
     assert {"text": "*T*\nB"} in payloads
-    assert {"content": "**T**\nB"} in payloads
+    assert {"content": "**T**\nB", "allowed_mentions": {"parse": []}} in payloads
 
 
 @pytest.mark.asyncio

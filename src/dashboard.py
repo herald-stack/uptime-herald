@@ -17,10 +17,19 @@ from fastapi import Path as PathParam
 from fastapi.responses import HTMLResponse
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
-from src import api_docs, db
-from src.config import VERSION, ConfigError, get_display_tz, load_config, load_theme
+from src import api_docs, db, warning_log
+from src.config import (
+    VERSION,
+    ConfigError,
+    get_display_tz,
+    has_startup_problem,
+    load_config,
+    load_theme,
+    theme_changed,
+)
 from src.db import get_aggregate_stats
 from src.i18n import format_datetime, get_js_translations, get_translations
+from src.log_safety import mask_address, mask_url, mask_urls
 from src.maintenance import describe_windows, get_active_maintenance
 from src.monitors.base import is_up
 from src.state import hourly_bar_scaffold
@@ -138,8 +147,23 @@ def _render_config_error(message: str) -> HTMLResponse:
     theme = load_theme(str(THEME_PATH))
     _install_translations(get_translations("en"))
     return HTMLResponse(
-        template.render(theme=theme, error_message=message), status_code=503,
+        template.render(
+            theme=theme, error_message=message, startup_problem=has_startup_problem(),
+        ),
+        status_code=503,
     )
+
+
+# --------------------------------------------------------------------------------------
+def _mask_check(check: dict, secret_url: bool) -> None:
+    """Hide what an address in a check could give away. A check saved by 1.0.3 or older,
+    or before its url was moved to a credential, holds more of the address."""
+    mask = mask_address if secret_url else mask_url
+    if check.get("error"):
+        check["error"] = mask_urls(check["error"], mask)
+    url = (check.get("details") or {}).get("url")
+    if url:
+        check["details"]["url"] = mask(url)
 
 
 # --------------------------------------------------------------------------------------
@@ -586,7 +610,7 @@ def _compute_display_status(
 
 
 # --------------------------------------------------------------------------------------
-def _compute_monitor_target(monitor_config: dict):
+def _compute_monitor_target(monitor_config: dict, secret_url: bool = False):
     """Build a human-readable target string for the monitor, plus whether it's
     safe to render as a clickable link.
 
@@ -597,8 +621,12 @@ def _compute_monitor_target(monitor_config: dict):
     """
     monitor_type = monitor_config["type"]
     if monitor_type == "http":
-        target = monitor_config.get("url")
-        target_is_safe_link = isinstance(target, str) and target.lower().startswith(
+        url = monitor_config.get("url")
+        if not isinstance(url, str):
+            return url, False
+        target: str | None = (mask_address if secret_url else mask_url)(url)
+        # A link would go to the address with its values hidden, so there is none.
+        target_is_safe_link = target == url and url.lower().startswith(
             ("http://", "https://")
         )
         return target, target_is_safe_link
@@ -667,7 +695,9 @@ async def monitor_detail(name: str):
     monitor_interval = monitor_config.get("check_interval_minutes", global_interval)
     interval_is_default = monitor_interval == global_interval
 
-    target, target_is_safe_link = _compute_monitor_target(monitor_config)
+    target, target_is_safe_link = _compute_monitor_target(
+        monitor_config, name in config.get("secret_urls", ())
+    )
 
     template = env.get_template("monitor.html")
     theme = load_theme(str(THEME_PATH))
@@ -770,6 +800,7 @@ async def get_checks(
     )
     _require_page(page, result["total_pages"])
     for c in result["checks"]:
+        _mask_check(c, name in config.get("secret_urls", ()))
         c["time"] = _format_display_time(c["time"], lang, display_tz)
     return result
 
@@ -843,7 +874,12 @@ async def get_all_checks(
         page, per_page, state_changes_only=not view_all
     )
     _require_page(page, result["total_pages"])
+    # A monitor that was removed may have kept its url in a credential, so only the
+    # host of its address is shown.
+    open_urls = {m["name"] for m in config.get("monitors", [])}
+    open_urls -= set(config.get("secret_urls", ()))
     for c in result["checks"]:
+        _mask_check(c, c.get("monitor") not in open_urls)
         c["time"] = _format_display_time(c["time"], lang, display_tz)
     return result
 
@@ -1033,7 +1069,8 @@ async def get_monitor_status(
     summary="The configured monitors",
     description=(
         "The monitors in monitors.yaml with what each one checks and how often. "
-        "A monitor's credentials are never returned."
+        "A monitor's credentials are never returned. When a url is kept in a "
+        "credential, only its scheme, host, and port are shown."
     ),
     responses={
         **api_docs.ok("The monitors.", api_docs.MONITORS),
@@ -1042,13 +1079,15 @@ async def get_monitor_status(
 )
 async def get_monitors():
     """Return the configured monitors: name, type, whether it is active, what
-    it checks, how often, and its tags. Credentials are never included."""
+    it checks, how often, and its tags. A login is never included, and a url kept in
+    a credential is shown only as far as the host and port."""
     config = _load_config_or_503()
     default_interval = config.get("global", {}).get("check_interval_minutes")
     monitors = []
     for m in config.get("monitors", []):
         if m["type"] == "http":
-            target = m["url"]
+            secret = m["name"] in config.get("secret_urls", ())
+            target = (mask_address if secret else mask_url)(m["url"])
         elif m["type"] == "tcp":
             target = f"{m['host']}:{m['port']}"
         else:
@@ -1083,6 +1122,53 @@ async def get_maintenance():
     it is active right now."""
     config = _load_config_or_503()
     return {"windows": describe_windows(config)}
+
+
+# --------------------------------------------------------------------------------------
+@router.get(
+    "/api/warnings",
+    summary="The warnings and errors that are still active",
+    description=(
+        "Warnings and errors do not stop Uptime Herald, and the dashboard does not "
+        "show them. This answer holds a copy of those that are still active, newest "
+        "first, so they can be read without access to the container logs. An entry is "
+        "removed when the same thing next succeeds or what it is about no longer has "
+        "the problem. A failed push alert or email recipients entry stays until it "
+        "is sent successfully, removed, or turned off, and changing a recipients "
+        "entry's to, monitors, or tags counts as removing it. An alert that every "
+        "channel failed to send has no entry of its own, because the entries of those "
+        "channels say why. Only the latest failure of each push alert and email "
+        "recipients entry is kept, except that a failed system notice is listed "
+        "beside a failed alert. A warning about something that happened "
+        "once is removed 24 "
+        "hours after it was last logged, so an empty list does not mean that nothing "
+        "has happened. A message that repeats is one entry with a count. A value that "
+        "could hold a secret, and the text of any exception other than a "
+        "configuration error, is replaced with "
+        "[hidden, see the container logs]. The hidden parts of an address show as "
+        "[hidden]. When a push alert "
+        "service refuses an alert, its error message is shown only when it is one "
+        "that Uptime Herald knows. The "
+        "list holds at most 500. A restart clears it. It answers 200 when the "
+        "configuration does not load."
+    ),
+    responses={
+        **api_docs.ok("The warnings that are still active.", api_docs.WARNINGS),
+    },
+)
+async def get_warnings():
+    """Return the warnings and errors that are still active, newest first."""
+    # A theme.yaml that has been fixed drops its warnings here, without anyone loading
+    # a page.
+    if warning_log.recent.has("theme:"):
+        # Read only when it has changed, because reading it logs its bad values.
+        if theme_changed(str(THEME_PATH)):
+            load_theme(str(THEME_PATH))
+    return {
+        "since": warning_log.started(),
+        "limit": warning_log.recent.limit,
+        "warnings": warning_log.recent.entries(),
+    }
 
 
 # --------------------------------------------------------------------------------------

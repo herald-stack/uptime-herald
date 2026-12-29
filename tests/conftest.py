@@ -57,6 +57,30 @@ def pytest_configure(config):
     )
 
 
+_CREDENTIAL_TESTED_MODULES = {"test_config", "test_config_hardening"}
+_CREDENTIAL_METHODS = ["credentials.ini", "credentials.d"]
+
+
+@pytest.fixture
+def _credentials_method():
+    """How the secrets of the push alerts reach the files in a configuration
+    test. The tests in _CREDENTIAL_TESTED_MODULES run once with each method (see
+    pytest_generate_tests), so both stay covered while credentials.ini is
+    supported. Any other test is not parameterized and gets the first."""
+    return _CREDENTIAL_METHODS[0]
+
+
+def pytest_generate_tests(metafunc):
+    if (
+        metafunc.module.__name__.rsplit(".", 1)[-1] in _CREDENTIAL_TESTED_MODULES
+        and "_credentials_method" in metafunc.fixturenames
+        and not metafunc.definition.get_closest_marker("raw_alerts")
+    ):
+        metafunc.parametrize(
+            "_credentials_method", _CREDENTIAL_METHODS, ids=["ini", "folder"]
+        )
+
+
 def _secrets_of(channel: dict, index: int):
     """Take the settings that carry a secret out of a push alert and return
     (label, values), or None when it has none or they cannot be written as text."""
@@ -78,9 +102,29 @@ def _secrets_of(channel: dict, index: int):
     return label, {k: str(v) for k, v in found.items()}
 
 
-def _move_alert_secrets_to_credentials(config_path) -> None:
+def _write_credential_folder(base, sections: dict) -> dict:
+    """Write each section as base/credentials.d/<label>.ini and return the ones
+    left over. A file holds one `setting = value` per line, so a section with a
+    line break in a value can only be written to credentials.ini."""
+    folder = base / "credentials.d"
+    folder.mkdir(exist_ok=True)
+    left = {}
+    for label, values in sections.items():
+        if any("\n" in v or "\r" in v for v in values.values()):
+            left[label] = values
+            continue
+        (folder / f"{label}.ini").write_text(
+            "".join(f"{k} = {v}\n" for k, v in values.items()), encoding="utf-8"
+        )
+    return left
+
+
+def _move_alert_secrets_to_credentials(
+    config_path, method: str = "credentials.ini"
+) -> None:
     """Write the settings of each push alert that carry a token, a key, or a
-    password into credentials.ini, and have the alert name them.
+    password into credentials.ini, or into one file each in credentials.d, and
+    have the alert name them.
 
     Those settings are not accepted in alerts.yaml, so a test that loads an
     alerts.yaml with a token in it would be refused. This writes the files
@@ -111,6 +155,10 @@ def _move_alert_secrets_to_credentials(config_path) -> None:
     if not sections:
         return
     alerts_file.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    if method == "credentials.d":
+        sections = _write_credential_folder(base, sections)
+        if not sections:
+            return
     credentials_file = base / "credentials.ini"
     parser = configparser.ConfigParser(interpolation=None)
     parser.optionxform = str  # type: ignore[assignment]
@@ -123,13 +171,12 @@ def _move_alert_secrets_to_credentials(config_path) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _alert_secrets_in_credentials_ini(request, monkeypatch):
+def _alert_secrets_in_credentials_ini(request, monkeypatch, _credentials_method):
     """In the configuration tests, load_config() first moves the secrets of the
-    push alerts into credentials.ini (see _move_alert_secrets_to_credentials)."""
+    push alerts into credentials.ini or credentials.d, whichever the test is
+    running with (see _move_alert_secrets_to_credentials)."""
     module = request.module
-    if module.__name__.rsplit(".", 1)[-1] not in {
-        "test_config", "test_config_hardening",
-    }:
+    if module.__name__.rsplit(".", 1)[-1] not in _CREDENTIAL_TESTED_MODULES:
         yield
         return
     if request.node.get_closest_marker("raw_alerts"):
@@ -138,7 +185,7 @@ def _alert_secrets_in_credentials_ini(request, monkeypatch):
     real = module.load_config
 
     def load_config(path="config.yaml"):
-        _move_alert_secrets_to_credentials(path)
+        _move_alert_secrets_to_credentials(path, _credentials_method)
         return real(path)
 
     monkeypatch.setattr(module, "load_config", load_config)

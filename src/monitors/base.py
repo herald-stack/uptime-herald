@@ -6,6 +6,7 @@ base.py - The check result type and helpers shared by all checks.
 """
 
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 
@@ -88,3 +89,13 @@ def is_up(status: str | None, expected_status: int | None = None) -> bool:
         return 200 <= code < 300
     # Non-numeric error strings (timeout, failed, etc.)
     return False
+
+
+# The name of the monitor whose check is running. Each check task has its own.
+checked_monitor: ContextVar[str] = ContextVar("checked_monitor", default="")
+
+
+# --------------------------------------------------------------------------------------
+def check_topic() -> str:
+    """The /api/warnings topic of the errors of the check that is running."""
+    return f"check:{checked_monitor.get()}"

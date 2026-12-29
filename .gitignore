@@ -12,8 +12,9 @@ docker-compose.override.yml
 
 .coverage
 
-# A real credentials.ini holds passwords; only credentials.default.ini is tracked
+# Real credentials hold passwords; only credentials.default.ini is tracked
 credentials.ini
+credentials.d/
 
 # The default config files and the starter compose files are not part of this
 # repository. A build that needs them copies them into this folder; keep those

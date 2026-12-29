@@ -319,7 +319,7 @@ def _check_window_active(window: dict, now_local: datetime) -> str | None:
     except (KeyError, ValueError, TypeError, IndexError, AttributeError) as e:
         logger.warning(
             "Invalid maintenance window '%s': %s",
-            window.get("name", "?"), e,
+            window.get("name", "?"), e, extra={"topic": "reread:maintenance"},
         )
     return None
 

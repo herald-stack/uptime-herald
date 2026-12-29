@@ -19,6 +19,7 @@ away.
 """
 
 import asyncio
+import re
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -372,6 +373,30 @@ async def test_insert_check_no_details_is_null(monkeypatch):
 # --- prune_old_checks -----------------------------------------------------------------
 
 
+def _statements(cur) -> list[str]:
+    """The kind of each statement: its first word and the table it names."""
+    return [
+        " ".join(re.search(
+            r"(SELECT|DELETE|UPDATE).*?\b(check_total|check_hourly|alert_log|checks|"
+            r"monitors)\b", sql, re.S,
+        ).groups()) + (" (lock)" if "FOR UPDATE" in sql else "")
+        for sql, _ in cur.executed
+    ]
+
+
+class _CountingCursor(FakeCursor):
+    """A cursor whose DELETEs on checks report the given row counts in turn."""
+
+    def __init__(self, deleted):
+        super().__init__()
+        self._deleted = list(deleted)
+
+    async def execute(self, sql, params=None):
+        await super().execute(sql, params)
+        if "DELETE FROM checks" in sql:
+            self.rowcount = self._deleted.pop(0)
+
+
 @pytest.mark.asyncio
 async def test_prune_old_checks_deletes_when_positive(monkeypatch):
     cur = FakeCursor()
@@ -379,32 +404,27 @@ async def test_prune_old_checks_deletes_when_positive(monkeypatch):
 
     await db.prune_old_checks("m1", 30)
 
-    assert len(cur.executed) == 3
-    sql, params = cur.executed[0]
-    assert "DELETE FROM checks" in sql
-    assert params[0] == "m1"
-    # the hourly summary is pruned too, keeping the hour the cutoff is in
-    sql, params = cur.executed[1]
-    assert "DELETE FROM check_hourly" in sql
-    assert params[0] == "m1"
+    # The counter is locked before `checks` is touched, in the order insert_check()
+    # uses, so the two can't deadlock.
+    assert _statements(cur) == [
+        "SELECT check_total (lock)", "DELETE checks", "DELETE check_hourly",
+        "DELETE alert_log",
+    ]
+    assert all(params[0] == "m1" for _, params in cur.executed[1:])
+    # the hourly summary keeps the hour the cutoff is in
+    params = cur.executed[2][1]
     assert params[1].minute == 0 and params[1].second == 0
-    # and so are the monitor's old alerts
-    sql, params = cur.executed[2]
-    assert "DELETE FROM alert_log" in sql
-    assert params[0] == "m1"
 
 
 @pytest.mark.asyncio
 async def test_prune_old_checks_takes_the_deleted_rows_off_the_counter(monkeypatch):
-    cur = FakeCursor()
-    cur.rowcount = 37
+    cur = _CountingCursor([37])
     conn = FakeConn(cur)
     monkeypatch.setattr(db, "_pool", FakePool(conn))
 
     await db.prune_old_checks("m1", 30)
 
-    assert len(cur.executed) == 4
-    sql, params = cur.executed[3]
+    sql, params = cur.executed[2]
     assert "UPDATE check_total" in sql and "GREATEST(total - %s, 0)" in sql
     assert params == (37,)
     # the delete and the counter change are one transaction
@@ -412,11 +432,25 @@ async def test_prune_old_checks_takes_the_deleted_rows_off_the_counter(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_a_long_history_is_pruned_in_short_transactions(monkeypatch):
+    """New checks wait for the counter while one runs."""
+    cur = _CountingCursor([db._DELETE_BATCH, db._DELETE_BATCH, 3])
+    conn = FakeConn(cur)
+    monkeypatch.setattr(db, "_pool", FakePool(conn))
+
+    await db.prune_old_checks("m1", 30)
+
+    assert conn.calls == ["begin", "commit"] * 3
+    counted = [params[0] for sql, params in cur.executed if "UPDATE check_total" in sql]
+    assert counted == [db._DELETE_BATCH, db._DELETE_BATCH, 3]
+
+
+@pytest.mark.asyncio
 async def test_prune_old_checks_rolls_back_when_a_statement_fails(monkeypatch):
     class _Failing(FakeCursor):
         async def execute(self, sql, params=None):
             await super().execute(sql, params)
-            if "DELETE FROM check_hourly" in sql:
+            if "UPDATE check_total" in sql:
                 raise RuntimeError("boom")
 
     cur = _Failing()
@@ -450,35 +484,28 @@ async def test_delete_monitor(monkeypatch):
 
     await db.delete_monitor("m1")
 
-    sql, params = cur.executed[1]
-    assert "DELETE FROM monitors" in sql
-    assert params == ("m1",)
+    # Every SELECT takes a lock. One that did not would make the change to the counter
+    # fail on MariaDB 11.6 and newer when another monitor is checked in between.
+    assert _statements(cur) == [
+        "SELECT check_total (lock)", "DELETE checks",
+        "SELECT monitors (lock)", "SELECT check_total (lock)", "DELETE checks",
+        "DELETE monitors",
+    ]
+    assert cur.executed[-1][1] == ("m1",)
 
 
 @pytest.mark.asyncio
 async def test_delete_monitor_takes_its_checks_off_the_counter(monkeypatch):
-    cur = FakeCursor(fetchone_results=[(120,)])
+    """Also a check that was saved between the two transactions."""
+    cur = _CountingCursor([120, 1])
     conn = FakeConn(cur)
     monkeypatch.setattr(db, "_pool", FakePool(conn))
 
     await db.delete_monitor("m1")
 
-    assert "SELECT COUNT(*) FROM checks WHERE monitor_name" in cur.executed[0][0]
-    assert "DELETE FROM monitors" in cur.executed[1][0]
-    sql, params = cur.executed[2]
-    assert "UPDATE check_total" in sql and "GREATEST(total - %s, 0)" in sql
-    assert params == (120,)
-    assert conn.calls == ["begin", "commit"]
-
-
-@pytest.mark.asyncio
-async def test_delete_monitor_leaves_the_counter_alone_without_checks(monkeypatch):
-    cur = FakeCursor(fetchone_results=[(0,)])
-    monkeypatch.setattr(db, "_pool", FakePool(FakeConn(cur)))
-
-    await db.delete_monitor("m1")
-
-    assert all("check_total" not in sql for sql, _ in cur.executed)
+    counted = [params for sql, params in cur.executed if "UPDATE check_total" in sql]
+    assert counted == [(120,), (1,)]
+    assert conn.calls == ["begin", "commit"] * 2
 
 
 # --- get_hourly_bars (bucketing/classification logic) ---------------------------------
@@ -1156,6 +1183,11 @@ class _SchemaFakeCursor:
         """Called for the counter lookup, which finds the counter already
         set, and for the checks.status length lookup."""
         return (self._status_len,)
+
+    async def fetchall(self):
+        """Called for the monitor name columns and the foreign keys. These tests find
+        none, as on a new database."""
+        return []
 
 
 def _assert_schema_work_happened(cur):

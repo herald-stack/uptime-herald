@@ -66,7 +66,7 @@ def test_per_page_does_not_claim_a_default_of_zero():
 def test_every_endpoint_that_reads_the_configuration_lists_the_503():
     for path, operations in _spec()["paths"].items():
         responses = operations["get"]["responses"]
-        reads_configuration = path not in ("/api/info", "/health")
+        reads_configuration = path not in ("/api/info", "/api/warnings", "/health")
         assert ("503" in responses) == reads_configuration, path
 
 

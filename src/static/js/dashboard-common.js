@@ -205,6 +205,8 @@ function refreshMonitorDetail(name) {
             return r.text();
         })
         .then(html => {
+            // Another view was opened while this one was loading
+            if (currentSelectedMonitor !== name) return;
             ['detail-panel', 'mobile-detail-view'].forEach(panelId => {
                 const panel = document.getElementById(panelId);
                 if (!panel || !panel.querySelector('.detail-view')) return;
@@ -240,7 +242,9 @@ function loadChecks(page) {
     fetch('/api/checks?page=' + page + '&per_page=' + CHECKS_PER_PAGE)
         .then(r => r.json())
         .then(data => {
-            renderChecks(data);
+            // A monitor's own table has the same id, and it may have replaced this
+            // one while the list was loading. The same goes for the quiet variant.
+            if (tbody.isConnected) renderChecks(data);
         })
         .catch(() => {
             tbody.innerHTML = '<tr><td colspan="5" class="muted">' + T.failed_load + '</td></tr>';
@@ -261,7 +265,7 @@ function loadChecksQuiet(page) {
         .then(r => r.json())
         .then(data => {
             const snapshot = JSON.stringify(data);
-            if (snapshot === _lastChecksSnapshot) return;
+            if (snapshot === _lastChecksSnapshot || !tbody.isConnected) return;
             renderChecks(data);
         })
         .catch(err => {

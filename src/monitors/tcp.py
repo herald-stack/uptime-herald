@@ -10,7 +10,7 @@ import logging
 import time
 
 from src.hostnames import to_dns_name
-from src.monitors.base import CheckResult, elapsed_ms
+from src.monitors.base import CheckResult, check_topic, elapsed_ms
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +41,10 @@ async def check_tcp(
             error=f"Connection refused: {e}",
         )
     except Exception as e:
-        logger.warning("TCP check error for %s:%s: %s", host, port, e)
+        logger.warning(
+            "TCP check error for %s:%s: %s", host, port, e,
+            extra={"topic": check_topic()},
+        )
         return CheckResult(
             status="down",
             response_ms=elapsed_ms(start),

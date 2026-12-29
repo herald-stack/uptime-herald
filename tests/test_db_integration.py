@@ -773,6 +773,42 @@ async def test_many_checks_recorded_at_once_all_succeed_and_are_all_counted():
     assert await _total_checks() == await _real_row_count()
 
 
+async def test_pruning_and_deleting_while_checks_are_recorded_never_fails():
+    """A DELETE locks the place in the index where another monitor's next check goes,
+    so the two have to take their locks in the same order or MariaDB fails one."""
+    import asyncio
+
+    base = _unique_name("lock")
+    pruned = [f"{base}-{i:02d}b" for i in range(10)]
+    checked = [f"{base}-{i:02d}a" for i in range(10)]  # each sorts just before one
+
+    async def record(name, minutes=0):
+        state = await db.load_state(name, "http")
+        async with db.transaction() as conn:
+            await db.save_state(state, conn=conn)
+            await db.insert_check(
+                monitor_name=name, check_time=_now_iso(minutes), status="200",
+                is_up=True, response_ms=10.0, conn=conn,
+            )
+
+    two_days = -2 * 24 * 60
+    for round_ in range(5):
+        for name in pruned:
+            await record(name, two_days)
+        remove = db.delete_monitor if round_ == 4 else (
+            lambda name: db.prune_old_checks(name, retention_days=1)
+        )
+        results = await asyncio.gather(
+            *(work for pair in zip(checked, pruned) for work in (
+                record(pair[0]), remove(pair[1]), record(pair[0]),
+            )),
+            return_exceptions=True,
+        )
+        assert [r for r in results if isinstance(r, Exception)] == []
+
+    assert await _total_checks() == await _real_row_count()
+
+
 async def test_a_check_that_fails_to_insert_is_not_counted():
     """The counter is updated before the insert, so a failed insert (here, a
     monitor that does not exist) has to take the count back with it."""
@@ -830,3 +866,227 @@ async def test_alert_log_records_pages_prunes_and_goes_with_its_monitor():
 
     await db.delete_monitor(other)
     assert (await db.get_alerts_paginated(monitor_name=other))["total"] == 0
+
+
+async def test_names_that_differ_in_capitals_or_accents_are_separate_monitors():
+    base = _unique_name("exact")
+    names = [f"{base}-Cafe", f"{base}-Café", f"{base}-cafe"]
+    for name in names:
+        await db.save_state(await db.load_state(name, "http"))
+    assert set(names) <= set(await db.get_all_monitor_names())
+    # Removed again, so a later test can give the columns their old collation.
+    for name in names:
+        await db.delete_monitor(name)
+
+
+@pytest.mark.parametrize("collation", ["utf8mb4_general_ci", "utf8mb4_uca1400_ai_ci"])
+async def test_migration_gives_an_old_database_exact_names_and_keeps_history(
+    collation, monkeypatch
+):
+    """A database made by 1.0.3 compares names without capitals, so a monitor renamed
+    from "Web" to "web" kept "Web" in `monitors` and wrote "web" in its newer rows."""
+    base = _unique_name("migrate")
+    old, new = f"{base}-Web", f"{base}-web"
+    monkeypatch.setattr(db, "configured_monitor_names", lambda: [new])
+    async with db._pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            for table, key in db._NAME_FOREIGN_KEYS:
+                await cur.execute(f"ALTER TABLE {table} DROP FOREIGN KEY {key}")
+            for table, column in [("monitors", "name")] + [
+                (t, "monitor_name") for t in db._NAME_CHILDREN
+            ]:
+                await cur.execute(
+                    f"ALTER TABLE {table} MODIFY {column} VARCHAR(255) "
+                    f"CHARACTER SET utf8mb4 COLLATE {collation} NOT NULL"
+                )
+    state = await db.load_state(old, "http")
+    await db.save_state(state)
+    await db.insert_check(monitor_name=old, check_time=_now_iso(-10),
+                          status="200", is_up=True, response_ms=1.0)
+    await db.insert_check(monitor_name=new, check_time=_now_iso(),
+                          status="200", is_up=True, response_ms=1.0)
+
+    await db.init_schema()
+    await db.init_schema()  # running it again changes nothing
+
+    stored = await db.get_all_monitor_names()
+    assert new in stored and old not in stored
+    assert len(await db.get_recent_checks(new, hours=24)) == 2
+    assert await db.get_recent_checks(old, hours=24) == []
+
+
+async def _old_name_columns(collation: str) -> None:
+    """Give the monitor name columns the collation of a database made before 1.0.4."""
+    async with db._pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            for table, key in db._NAME_FOREIGN_KEYS:
+                await cur.execute(f"ALTER TABLE {table} DROP FOREIGN KEY {key}")
+            for table, column in [("monitors", "name")] + [
+                (t, "monitor_name") for t in db._NAME_CHILDREN
+            ]:
+                await cur.execute(
+                    f"ALTER TABLE {table} MODIFY {column} VARCHAR(255) "
+                    f"CHARACTER SET utf8mb4 COLLATE {collation} NOT NULL"
+                )
+
+
+async def test_migration_matches_names_as_the_old_collation_did(monkeypatch):
+    """uca1400, the default on MariaDB 11.5 and newer, has "ß" equal to "ss" and tells
+    emoji apart. Matching with another collation would merge or strand rows."""
+    base = _unique_name("uca")
+    red, green = f"{base}-🔴", f"{base}-🟢"
+    old, new = f"{base}-Strasse", f"{base}-Straße"
+    monkeypatch.setattr(db, "configured_monitor_names", lambda: [red, green, new])
+    await _old_name_columns("utf8mb4_uca1400_ai_ci")
+    for name in (red, green, old):
+        await db.save_state(await db.load_state(name, "http"))
+    for name in (red, green, new):
+        await db.insert_check(monitor_name=name, check_time=_now_iso(),
+                              status="200", is_up=True, response_ms=1.0)
+
+    await db.init_schema()
+
+    stored = await db.get_all_monitor_names()
+    assert {red, green, new} <= set(stored) and old not in stored
+    for name in (red, green, new):
+        assert len(await db.get_recent_checks(name, hours=24)) == 1
+        await db.delete_monitor(name)
+
+
+async def test_migration_runs_before_the_tables_an_old_database_lacks_are_created(
+    monkeypatch,
+):
+    """A database from 1.0.1 has no alert_log. It can't be created with a foreign key
+    to a name column that still has the old collation."""
+    monkeypatch.setattr(db, "configured_monitor_names", lambda: [])
+    name = _unique_name("lacking")
+    async with db._pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("DROP TABLE alert_log, check_hourly")
+            await cur.execute("ALTER TABLE checks DROP FOREIGN KEY fk_monitor")
+            for table, column in [
+                ("monitors", "name"), ("checks", "monitor_name"),
+                ("check_changes", "monitor_name"),
+            ]:
+                await cur.execute(
+                    f"ALTER TABLE {table} MODIFY {column} VARCHAR(255) "
+                    "CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL"
+                )
+    await db.save_state(await db.load_state(name, "http"))
+
+    await db.init_schema()
+
+    await db.insert_check(monitor_name=name, check_time=_now_iso(),
+                          status="200", is_up=True, response_ms=1.0)
+    await db.insert_alert_log(name, "down", [("email", True)])
+    await db.delete_monitor(name)
+
+
+@pytest.mark.parametrize("collation", ["utf8mb4_general_ci", "utf8mb4_uca1400_ai_ci"])
+async def test_migration_gives_a_shared_history_to_the_first_listed(
+    collation, monkeypatch
+):
+    """1.0.3 let "Cafe" and "Café" both be configured, with one history."""
+    base = _unique_name("shared")
+    plain, accented = f"{base}-Cafe", f"{base}-Café"
+    added = f"{base}-CAFE"  # listed first, and new with this start
+    monkeypatch.setattr(
+        db, "configured_monitor_names", lambda: [added, accented, plain]
+    )
+    await _old_name_columns(collation)
+    state = await db.load_state(plain, "http")
+    state.status = "500"
+    await db.save_state(state)
+    for minutes, name, status in [
+        (-40, accented, "200"), (-30, plain, "200"), (-20, accented, "200"),
+        (-10, plain, "500"),
+    ]:
+        await db.insert_check(monitor_name=name, check_time=_now_iso(minutes),
+                              status=status, is_up=status == "200", response_ms=1.0)
+
+    await db.init_schema()
+    await db.init_schema()
+
+    stored = set(await db.get_all_monitor_names())
+    assert accented in stored and plain not in stored
+    assert len(await db.get_recent_checks(accented, hours=24)) == 4
+    assert (await db.load_state(accented, "http")).status == "200"
+    assert (await db.load_state(plain, "http")).total_checks == 0
+    await db.delete_monitor(accented)
+
+
+async def test_migration_stops_before_changing_anything_without_monitors_yaml(
+    monkeypatch,
+):
+    base = _unique_name("noyaml")
+    plain, accented = f"{base}-Cafe", f"{base}-Café"
+    await _old_name_columns("utf8mb4_general_ci")
+    await db.save_state(await db.load_state(plain, "http"))
+    for name in (plain, accented):
+        await db.insert_check(monitor_name=name, check_time=_now_iso(),
+                              status="401", is_up=True, response_ms=1.0)
+
+    monkeypatch.setattr(db, "configured_monitor_names", lambda: None)
+    with pytest.raises(RuntimeError, match="monitors.yaml"):
+        await db.init_schema()
+
+    monkeypatch.setattr(db, "configured_monitor_names", lambda: [plain, accented])
+    await db.init_schema()
+    assert len(await db.get_recent_checks(plain, hours=24)) == 2
+    await db.delete_monitor(plain)
+
+
+async def test_migration_keeps_the_history_of_a_monitor_renamed_and_not_yet_checked(
+    monkeypatch,
+):
+    base = _unique_name("renamed")
+    old, new = f"{base}-Web", f"{base}-web"
+    monkeypatch.setattr(db, "configured_monitor_names", lambda: [new])
+    await _old_name_columns("utf8mb4_general_ci")
+    await db.save_state(await db.load_state(old, "http"))
+    await db.insert_check(monitor_name=old, check_time=_now_iso(),
+                          status="200", is_up=True, response_ms=1.0)
+
+    await db.init_schema()
+
+    assert len(await db.get_recent_checks(new, hours=24)) == 1
+    await db.delete_monitor(new)
+
+
+async def test_migration_passes_over_a_first_listed_monitor_that_was_never_checked(
+    monkeypatch,
+):
+    base = _unique_name("idle")
+    idle, running = f"{base}-Cafe", f"{base}-Café"
+    monkeypatch.setattr(db, "configured_monitor_names", lambda: [idle, running])
+    await _old_name_columns("utf8mb4_general_ci")
+    await db.save_state(await db.load_state(idle, "http"))
+    for minutes, name, status in [(-20, running, "500"), (-10, idle, "inactive")]:
+        await db.insert_check(monitor_name=name, check_time=_now_iso(minutes),
+                              status=status, is_up=None, response_ms=None)
+
+    await db.init_schema()
+
+    assert len(await db.get_recent_checks(running, hours=24)) == 2
+    assert (await db.load_state(running, "http")).status == "500"
+    await db.delete_monitor(running)
+
+
+async def test_migration_knows_a_first_listed_monitor_whose_capitals_changed(
+    monkeypatch,
+):
+    base = _unique_name("recap")
+    renamed, other = f"{base}-Cafe", f"{base}-Café"
+    before = f"{base}-cafe"
+    monkeypatch.setattr(db, "configured_monitor_names", lambda: [renamed, other])
+    await _old_name_columns("utf8mb4_general_ci")
+    await db.save_state(await db.load_state(before, "http"))
+    for minutes, name, status in [(-20, before, "200"), (-10, other, "500")]:
+        await db.insert_check(monitor_name=name, check_time=_now_iso(minutes),
+                              status=status, is_up=status == "200", response_ms=1.0)
+
+    await db.init_schema()
+
+    assert len(await db.get_recent_checks(renamed, hours=24)) == 2
+    assert (await db.load_state(renamed, "http")).status == "200"
+    await db.delete_monitor(renamed)

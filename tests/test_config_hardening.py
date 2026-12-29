@@ -52,7 +52,7 @@ def _load(tmp_path, global_=None, monitors=None, tags=None, alerts=None,
 
 
 def _push(**fields):
-    return {"push_alerts": [{"monitors": "all", **fields}]}
+    return {"push_alerts": [{"name": "Alert", "monitors": "all", **fields}]}
 
 
 # --- Numbers --------------------------------------------------------------------------
@@ -630,10 +630,10 @@ def test_the_old_block_level_email_settings_are_rejected(tmp_path):
         _load(tmp_path, alerts={"email": {"to": ["a@b.com"], "recipients": []}})
 
 
-def test_smtp_login_in_alerts_yaml_points_at_credentials_ini(tmp_path):
+def test_smtp_login_in_alerts_yaml_points_at_credentials_d(tmp_path):
     with pytest.raises(
         ConfigError,
-        match="'smtp_user' — use 'username' in a credential in credentials.ini",
+        match="'smtp_user' — use 'username' in a credential in credentials.d",
     ):
         _load(tmp_path, alerts={"email": {"smtp_user": "x", "recipients": []}})
 
@@ -646,13 +646,13 @@ def test_a_misspelled_setting_in_a_recipients_entry_is_rejected(tmp_path):
 
 
 @pytest.mark.parametrize("alert,message", [
-    ({"type": "generic", "url": "http://x.com", "monitor": "x"},
+    ({"name": "Alert 1", "type": "generic", "url": "http://x.com", "monitor": "x"},
      "push alert 1 \\(type 'generic'\\): unknown setting 'monitor' — did you mean 'monitors'"),
-    ({"type": "telegram", "bot_token": "1:a", "chat_id": "1", "url": "http://x.com"},
+    ({"name": "Alert 2", "type": "telegram", "bot_token": "1:a", "chat_id": "1", "url": "http://x.com"},
      "'url' does not apply to this type"),
-    ({"type": "slack", "url": "https://hooks.slack.com/x", "bot_token": "1:a"},
+    ({"name": "Alert 3", "type": "slack", "url": "https://hooks.slack.com/x", "bot_token": "1:a"},
      "'bot_token' does not apply to this type — it is used by 'telegram'"),
-    ({"type": "callmebot", "channel": "facebook", "api_key": "k", "phone": "+15551234567"},
+    ({"name": "Alert 4", "type": "callmebot", "channel": "facebook", "api_key": "k", "phone": "+15551234567"},
      "'phone' does not apply to the channel 'facebook' — it is used by 'whatsapp' and 'signal'"),
     ({"typ": "slack", "url": "https://x"},
      "push alert 1: unknown setting 'typ' — did you mean 'type'"),
@@ -694,10 +694,10 @@ def test_a_name_that_is_valid_for_its_place_is_never_rejected(tmp_path):
         alerts={
             "email": {**_EMAIL, "from_name": "X", "subject_prefix": "[X]"},
             "push_alerts": [
-                {"type": "ntfy", "url": "https://ntfy.sh/t", "username": "u",
+                {"name": "Alert 5", "type": "ntfy", "url": "https://ntfy.sh/t", "username": "u",
                  "password": "p", "token": "t", "priority": "high",
                  "enabled": True, "system": True, "monitors": ["A"], "tags": ["a"]},
-                {"type": "callmebot", "channel": "whatsapp",
+                {"name": "Alert 6", "type": "callmebot", "channel": "whatsapp",
                  "phone": "+15551234567", "api_key": "k", "monitors": "all"},
             ],
         },
@@ -729,7 +729,7 @@ def test_a_secret_written_in_alerts_yaml_is_refused(tmp_path, ctype, fields, sec
         _load(tmp_path, alerts=_push(type=ctype, **fields))
     message = str(err.value)
     assert f"has {secret} in alerts.yaml" in message
-    assert "credentials.ini" in message
+    assert "credentials.d" in message
     assert "SECRET" not in message
 
 
@@ -746,8 +746,8 @@ def test_an_alert_takes_its_secrets_from_the_credential_it_names(tmp_path):
 
 
 @pytest.mark.raw_alerts
-def test_an_alert_that_needs_a_secret_says_to_put_it_in_credentials_ini(tmp_path):
-    with pytest.raises(ConfigError, match=r"put url in credentials.ini"):
+def test_an_alert_that_needs_a_secret_says_to_put_it_in_credentials_d(tmp_path):
+    with pytest.raises(ConfigError, match=r"put url in credentials.d"):
         _load(tmp_path, alerts=_push(type="discord"))
 
 
@@ -782,5 +782,203 @@ def test_a_credential_used_by_an_alert_is_not_reported_as_unused(tmp_path, caplo
 def test_a_credential_used_by_nothing_is_reported_once(tmp_path, caplog):
     with caplog.at_level(logging.WARNING, logger="src.config"):
         _load(tmp_path, files={"credentials.ini": "[spare]\nurl = x\n"})
-    assert "[spare]" in caplog.text
+    assert "'spare'" in caplog.text
     assert "not used by any monitor or alert" in caplog.text
+
+
+# --- File size ------------------------------------------------------------------------
+
+_OVER_LIMIT = "# padding\n" * (config_module.YAML_MAX_BYTES // 10 + 1)
+
+
+@pytest.mark.parametrize("name", [
+    "config.yaml", "monitors.yaml", "alerts.yaml", "tags.yaml", "maintenance.yaml",
+])
+def test_a_yaml_file_over_the_limit_is_a_config_error(tmp_path, name):
+    with pytest.raises(ConfigError, match=rf"{name} is larger than 512 KB"):
+        _load(tmp_path, files={name: _OVER_LIMIT})
+
+
+def test_a_yaml_file_at_the_limit_is_read(tmp_path):
+    padding = "#" * (config_module.YAML_MAX_BYTES - len("monitors: []\n") - 1)
+    text = f"monitors: []\n{padding}\n"
+    assert len(text) == config_module.YAML_MAX_BYTES
+    _load(tmp_path, files={"monitors.yaml": text})
+
+
+def test_a_yaml_file_over_the_limit_is_read_only_as_far_as_the_limit(
+    tmp_path, monkeypatch,
+):
+    sizes = []
+    real_open = open
+
+    def recording_open(file, mode="r", *args, **kwargs):
+        handle = real_open(file, mode, *args, **kwargs)
+        if str(file).endswith("monitors.yaml") and "b" in mode:
+            real_read = handle.read
+
+            class Wrapper:
+                def read(self, size=-1):
+                    sizes.append(size)
+                    return real_read(size)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    handle.close()
+
+            return Wrapper()
+        return handle
+
+    monkeypatch.setattr("builtins.open", recording_open)
+    with pytest.raises(ConfigError, match="larger than 512 KB"):
+        _load(tmp_path, files={"monitors.yaml": _OVER_LIMIT * 20})
+    assert sizes == [config_module.YAML_MAX_BYTES + 1]
+
+
+def test_a_theme_file_over_the_limit_uses_the_defaults(tmp_path, caplog):
+    path = tmp_path / "theme.yaml"
+    path.write_text(_OVER_LIMIT)
+    with caplog.at_level(logging.WARNING, logger="src.config"):
+        theme = load_theme(str(path))
+    assert theme == config_module.THEME_DEFAULTS
+    assert "larger than 512 KB" in caplog.text
+
+
+# --- A name written twice -------------------------------------------------------------
+
+_MONITOR = "monitors:\n  - name: M\n    type: http\n    url: http://example.com\n"
+_EMAIL_ALERT = (
+    "alerts:\n  email:\n    from: a@b.com\n    smtp_host: smtp.example.com\n"
+    "    smtp_port: 25\n    recipients:\n      - to: [a@b.com]\n"
+    "        monitors: all\n"
+)
+_WINDOW = (
+    "maintenance:\n  - name: W\n    start_day: Sunday\n    end_day: Sunday\n"
+    "    start_time: '01:00'\n    end_time: '02:00'\n    monitors: all\n"
+)
+
+
+@pytest.mark.parametrize("name, text, repeated", [
+    ("config.yaml", "global:\n  timeout: 10\n  timeout: 30\n", "timeout"),
+    ("config.yaml", "global:\n  timeout: 10\nglobal:\n  timeout: 30\n", "global"),
+    ("monitors.yaml", _MONITOR + "    timeout: 10\n    timeout: 30\n", "timeout"),
+    ("monitors.yaml", _MONITOR + _MONITOR, "monitors"),
+    ("alerts.yaml", _EMAIL_ALERT.replace("smtp_port: 25\n", "smtp_port: 25\n    smtp_port: 587\n"),
+     "smtp_port"),
+    ("alerts.yaml", _EMAIL_ALERT + _EMAIL_ALERT, "alerts"),
+    ("tags.yaml", "tags:\n  - a\ntags:\n  - b\n", "tags"),
+    ("maintenance.yaml", _WINDOW + "    start_time: '03:00'\n", "start_time"),
+    ("maintenance.yaml", _WINDOW + _WINDOW, "maintenance"),
+])
+@pytest.mark.raw_alerts
+def test_a_name_written_twice_is_a_config_error(tmp_path, name, text, repeated):
+    where = [
+        number for number, line in enumerate(text.splitlines(), start=1)
+        if line.strip().startswith(f"{repeated}:")
+    ]
+    with pytest.raises(ConfigError) as caught:
+        _load(tmp_path, files={name: text})
+    assert str(caught.value) == (
+        f"{name} has '{repeated}' more than once, on line {where[0]} "
+        f"and line {where[1]} — keep only one of them"
+    )
+
+
+@pytest.mark.raw_alerts
+def test_the_same_name_in_different_mappings_is_fine(tmp_path):
+    two = (
+        "monitors:\n  - name: A\n    type: http\n    url: http://a.example.com\n"
+        "    timeout: 10\n  - name: B\n    type: http\n    url: http://b.example.com\n"
+        "    timeout: 20\n"
+    )
+    config = _load(tmp_path, global_={"timeout": 5}, files={"monitors.yaml": two})
+    assert [m["timeout"] for m in config["monitors"]] == [10, 20]
+
+
+def test_a_name_that_overrides_a_merged_one_is_not_a_repeat(tmp_path):
+    path = tmp_path / "x.yaml"
+    path.write_text("base: &b\n  a: 1\n  b: 2\nthing:\n  <<: *b\n  a: 9\n")
+    loaded = config_module._load_yaml_file(path, {})
+    assert loaded["thing"] == {"a": 9, "b": 2}
+
+
+# --- YAML the parser can't turn into values -------------------------------------------
+
+
+@pytest.mark.parametrize("text", [
+    "monitors:\n  - name: A\n   url: https://example.com/SECRETVALUE: x\n",
+    'monitors:\n  - name: "SECRETVALUE\n',
+    "monitors:\n  - name: *SECRETVALUE\n",
+    "monitors:\n  - name: !SECRETVALUE x\n",
+    "monitors:\n  - name: !x!SECRETVALUE x\n",
+    "monitors:\n  - name: &SECRETVALUE a\n    type: &SECRETVALUE b\n",
+    "monitors:\n  - name: 2026-02-30SECRETVALUE: [\n",
+])
+def test_a_yaml_error_never_shows_the_text_of_the_file(tmp_path, text):
+    """The error is shown on the dashboard, and the line can hold a secret."""
+    with pytest.raises(ConfigError, match="Invalid YAML in monitors.yaml") as err:
+        _load(tmp_path, files={"monitors.yaml": text})
+    assert "SECRETVALUE" not in str(err.value)
+    assert re.search(r'in ".*monitors\.yaml", line \d+, column \d+', str(err.value))
+
+
+@pytest.mark.parametrize("value, problem", [
+    ("2026-02-30", "a date or time that does not exist"),
+    ("9" * 5000, "a number that can't be read"),
+    ("!!float abc", "a value that can't be read"),
+    ("!!bool abc", "a value that can't be read"),
+])
+def test_a_value_yaml_cannot_convert_is_a_configuration_error(tmp_path, value, problem):
+    text = f"maintenance:\n  - name: A\n    start_day: {value}\n"
+    with pytest.raises(ConfigError, match="put it in quotes") as err:
+        _load(tmp_path, files={"maintenance.yaml": text})
+    assert problem in str(err.value) and "line 3, column 16" in str(err.value)
+
+
+def test_yaml_nested_too_deeply_is_a_configuration_error(tmp_path):
+    with pytest.raises(ConfigError, match="nested too deeply"):
+        _load(tmp_path, files={"tags.yaml": "tags: " + "[" * 5000})
+
+
+@pytest.mark.parametrize("text", [
+    "links:\n  color: 2026-02-30\n", "links: " + "[" * 5000, "links: *SECRETVALUE\n",
+], ids=["date", "nested", "alias"])
+def test_a_theme_yaml_cannot_convert_uses_the_defaults(tmp_path, caplog, text):
+    """The Configuration Error page loads the theme, so this must not raise."""
+    path = tmp_path / "theme.yaml"
+    path.write_text(text)
+    assert load_theme(str(path)) == config_module.THEME_DEFAULTS
+    assert "Invalid YAML in theme file" in caplog.text
+    assert "SECRETVALUE" not in caplog.text
+
+
+# --- The url of a push alert ----------------------------------------------------------
+
+
+def _generic(url):
+    return _push(type="generic", url=url)
+
+
+def test_a_push_alert_url_may_have_a_login(tmp_path):
+    config = _load(tmp_path, alerts=_generic("https://user:p%40ss@example.com/hook"))
+    url = config["alerts"]["push_alerts"][0]["url"]
+    assert url == "https://user:p%40ss@example.com/hook"
+
+
+@pytest.mark.parametrize("url", [
+    "https://user:pass@example.com:99999/hook", "https://user:pass@/hook",
+    "https://user:pass@127.1/hook", "https://user:pa ss@example.com/hook",
+    "https://user:pass@example.com/hook#part",
+])
+def test_the_rest_of_a_push_alert_url_with_a_login_is_checked(tmp_path, url):
+    with pytest.raises(ConfigError, match="has a url that is not valid") as err:
+        _load(tmp_path, alerts=_generic(url))
+    assert "pass" not in str(err.value)
+
+
+def test_a_url_port_of_thousands_of_digits_is_a_configuration_error(tmp_path):
+    monitor = {**_HTTP, "url": "http://example.com:" + "1" * 5000}
+    with pytest.raises(ConfigError, match="the port must be a whole number"):
+        _load(tmp_path, monitors=[monitor])

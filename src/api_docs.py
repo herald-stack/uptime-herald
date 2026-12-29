@@ -160,9 +160,25 @@ RESPONSE_TIMES = {
 ALERTS = _page("alerts", {"monitor": "Website", **_ALERT})
 MONITOR_ALERTS = _page("alerts", _ALERT)
 INFO = {
-    "version": "1.0.3",
+    "version": "1.0.4",
     "database": "mariadb",
     "database_version": "12.3.3-MariaDB-ubu2404",
     "config": {"ok": True, "error": None},
+}
+WARNINGS = {
+    "since": "2026-12-21T03:00:00+00:00",
+    "limit": 500,
+    "warnings": [
+        {
+            "level": "WARNING",
+            "message": (
+                "Push alert 'Team Telegram' (telegram) was refused with status code "
+                "401. The error message from the service is Unauthorized."
+            ),
+            "count": 3,
+            "first": "2026-12-21T03:04:10+00:00",
+            "last": "2026-12-21T03:14:10+00:00",
+        }
+    ],
 }
 HEALTH_OK = {"status": "ok"}

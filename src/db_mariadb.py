@@ -37,7 +37,9 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
 import aiomysql
+import pymysql
 
+from src.config import configured_monitor_names
 from src.state import (
     MonitorState,
     bar_status,
@@ -107,7 +109,7 @@ _EXCLUDE_VERIFYING_SQL = (
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS monitors (
-    name             VARCHAR(255) NOT NULL PRIMARY KEY,
+    name             VARCHAR(255) COLLATE utf8mb4_nopad_bin NOT NULL PRIMARY KEY,
     type             VARCHAR(50)  NOT NULL,
     status           VARCHAR(20)  NOT NULL DEFAULT 'unknown',
     last_check       DATETIME(3)  NULL,
@@ -123,7 +125,7 @@ CREATE TABLE IF NOT EXISTS monitors (
 
 CREATE TABLE IF NOT EXISTS checks (
     id            BIGINT       NOT NULL AUTO_INCREMENT PRIMARY KEY,
-    monitor_name  VARCHAR(255) NOT NULL,
+    monitor_name  VARCHAR(255) COLLATE utf8mb4_nopad_bin NOT NULL,
     check_time    DATETIME(3)  NOT NULL,
     -- VARCHAR(20), not (10): the longest real value is the
     -- 'maintenance' log-row marker at 11 characters. At (10) every
@@ -159,7 +161,7 @@ CREATE INDEX IF NOT EXISTS idx_check_is_up ON checks (is_up, status);
 -- their check is pruned or its monitor deleted (ON DELETE CASCADE).
 CREATE TABLE IF NOT EXISTS check_changes (
     check_id      BIGINT       NOT NULL PRIMARY KEY,
-    monitor_name  VARCHAR(255) NOT NULL,
+    monitor_name  VARCHAR(255) COLLATE utf8mb4_nopad_bin NOT NULL,
     check_time    DATETIME(3)  NOT NULL,
     INDEX idx_changes_time (check_time),
     INDEX idx_changes_monitor_time (monitor_name, check_time),
@@ -186,7 +188,7 @@ CREATE TABLE IF NOT EXISTS system_notices (
 --                           retry-verification rows (state.counts_toward_stats)
 --   resp_sum / resp_count   response time of the counted, up checks that have one
 CREATE TABLE IF NOT EXISTS check_hourly (
-    monitor_name  VARCHAR(255) NOT NULL,
+    monitor_name  VARCHAR(255) COLLATE utf8mb4_nopad_bin NOT NULL,
     hour_start    DATETIME     NOT NULL,
     up_count      INT          NOT NULL DEFAULT 0,
     down_count    INT          NOT NULL DEFAULT 0,
@@ -210,7 +212,7 @@ CREATE TABLE IF NOT EXISTS check_hourly (
 CREATE TABLE IF NOT EXISTS alert_log (
     id            BIGINT       NOT NULL AUTO_INCREMENT PRIMARY KEY,
     sent_at       DATETIME(3)  NOT NULL,
-    monitor_name  VARCHAR(255) NOT NULL,
+    monitor_name  VARCHAR(255) COLLATE utf8mb4_nopad_bin NOT NULL,
     kind          VARCHAR(20)  NOT NULL,
     channel       VARCHAR(40)  NOT NULL,
     accepted      BOOLEAN      NOT NULL,
@@ -225,7 +227,8 @@ CREATE TABLE IF NOT EXISTS alert_log (
 -- show its total without counting a table that can hold millions of rows
 -- (InnoDB has no stored row count, so COUNT(*) reads the whole table).
 -- insert_check() adds one, prune_old_checks() and delete_monitor() subtract
--- the rows they delete, in the same transaction as the change.
+-- the rows they delete, in the same transaction as the change. Whatever
+-- adds or deletes checks locks this row first (see _lock_check_total).
 CREATE TABLE IF NOT EXISTS check_total (
     id     TINYINT NOT NULL PRIMARY KEY,
     total  BIGINT  NOT NULL
@@ -325,6 +328,239 @@ async def _migrate_status_column(cur) -> None:
         )
 
 
+# A monitor's name is compared exactly, as on PostgreSQL. MariaDB's usual collations
+# ignore capitals and accents, so "Cafe" and "Café" would be one monitor.
+_NAME_COLLATION = "utf8mb4_nopad_bin"
+_NAME_CHILDREN = ("checks", "check_changes", "check_hourly", "alert_log")
+_NAME_FOREIGN_KEYS = (
+    ("checks", "fk_monitor"),
+    ("check_hourly", "fk_hourly_monitor"),
+    ("alert_log", "fk_alert_monitor"),
+)
+
+
+# --------------------------------------------------------------------------------------
+# The error numbers that mean no monitor's check can be saved.
+_OUTAGE_ERRORS = {
+    1040, 1203, 1226,  # too many connections, for the server or for the user
+    1053, 1927, 2002, 2003, 2006, 2013, 4031,  # unreachable, or closed by the server
+    1044, 1045, 1049,  # the login or the database is refused
+    1021, 1114, 1290, 1836,  # the disk is full, or the server is read-only
+}
+
+
+def is_database_outage(error: BaseException) -> bool:
+    """Whether an error means the database can't be reached or won't take changes, so
+    that it affects every monitor."""
+    if isinstance(error, pymysql.err.InterfaceError):
+        return True
+    return (
+        isinstance(error, pymysql.err.OperationalError)
+        and bool(error.args)
+        and error.args[0] in _OUTAGE_ERRORS
+    )
+
+
+# --------------------------------------------------------------------------------------
+async def _require_readable_names(cur) -> None:
+    """Stop before anything is changed when there is history to keep and monitors.yaml
+    can't say how the names are written now. Choosing wrong can't be undone."""
+    await cur.execute("SELECT 1 FROM monitors LIMIT 1")
+    if await cur.fetchone():
+        raise RuntimeError(
+            "monitors.yaml can't be used, and the Configuration error line above says "
+            "why. It is needed once to change how monitor names are compared. Fix the "
+            "file, and the container starts on its own. If you have no monitors, the "
+            "file can hold just `monitors: []`."
+        )
+
+
+# --------------------------------------------------------------------------------------
+async def _choose_spelling(
+    cur, old: str, names: list[str], has_checks: bool
+) -> tuple[str, str]:
+    """The spelling that the `monitors` row called `old` is given, and the spelling
+    its history is under, which differs when the capitals have just been changed.
+    `names` are those in monitors.yaml that the row could be, in the order listed."""
+    # One with no real check has no history to keep, wherever it is listed. It may
+    # have just been added, or have only been inactive or under maintenance.
+    if len(names) > 1 and has_checks:
+        await cur.execute(
+            "SELECT DISTINCT CAST(monitor_name AS BINARY) FROM checks "
+            "WHERE monitor_name = %s "
+            "AND status != 'maintenance' AND status != 'inactive'",
+            (old,),
+        )
+        recorded = sorted(row[0].decode() for row in await cur.fetchall())
+        for name in names:
+            if name in recorded:
+                return name, name
+            # Capitals changed since its last check. Accents still tell them apart.
+            for spelling in recorded:
+                if spelling not in names and spelling.casefold() == name.casefold():
+                    return name, spelling
+    if names:
+        return names[0], names[0]
+    if not has_checks:
+        return old, old
+    # Not in monitors.yaml any more: the spelling of the newest check.
+    await cur.execute(
+        "SELECT monitor_name FROM checks WHERE monitor_name = %s "
+        "ORDER BY check_time DESC LIMIT 1",
+        (old,),
+    )
+    found = await cur.fetchone()
+    newest = found[0] if found else old
+    return newest, newest
+
+
+# --------------------------------------------------------------------------------------
+async def _unify_name_spellings(cur, tables: set[str], configured: list[str]) -> None:
+    """Give each monitor's rows one spelling of its name.
+
+    A monitor whose name's capitals or accents were changed kept its first spelling in
+    `monitors`, while its newer rows have the new one. All of its rows are given the
+    spelling that monitors.yaml has.
+
+    Two monitors whose names this database could not tell apart, such as "Cafe" and
+    "Café", shared one row in `monitors` and one history. Of the two, the one listed
+    first in monitors.yaml that has checks keeps the history, and the other starts
+    fresh.
+    """
+    children = [table for table in _NAME_CHILDREN if table in tables]
+    await cur.execute("SELECT name FROM monitors")
+    rows = [row[0] for row in await cur.fetchall()]
+    # The names in monitors.yaml that each row is, as this database compares them,
+    # in the order they are listed.
+    listed: dict = {}
+    for name in configured:
+        await cur.execute("SELECT name FROM monitors WHERE name = %s", (name,))
+        for (row,) in await cur.fetchall():
+            listed.setdefault(row, []).append(name)
+    for old in rows:
+        names = listed.get(old, [])
+        new, own = await _choose_spelling(cur, old, names, "checks" in children)
+        if len(names) > 1 and "checks" in children:
+            # The shared row may hold the other monitor's status.
+            await cur.execute(
+                "UPDATE monitors SET status = COALESCE((SELECT status FROM checks "
+                "WHERE monitor_name = %s AND BINARY monitor_name = BINARY %s "
+                "AND status != 'maintenance' AND status != 'inactive' "
+                f"AND {_EXCLUDE_VERIFYING_SQL} "
+                "ORDER BY check_time DESC LIMIT 1), 'unknown') WHERE name = %s "
+                # Only while the checks still tell the two monitors apart.
+                "AND EXISTS (SELECT 1 FROM checks WHERE monitor_name = %s "
+                "AND BINARY monitor_name != BINARY %s)",
+                (old, own, old, old, own),
+            )
+            # So may the times. The last change isn't recorded anywhere else.
+            shared = (
+                "AND EXISTS (SELECT 1 FROM checks WHERE monitor_name = %s "
+                "AND BINARY monitor_name != BINARY %s)"
+            )
+            await cur.execute(
+                "UPDATE monitors SET last_change = NULL "  # noqa: S608
+                f"WHERE name = %s {shared}",
+                (old, old, own),
+            )
+            # With no alert of its own in the log, the shared time is kept. It can
+            # delay one repeat alert by the cooldown, where clearing it could send
+            # one that isn't due.
+            if "alert_log" in children:
+                await cur.execute(
+                    "UPDATE monitors SET last_alert_sent = COALESCE((SELECT "
+                    "MAX(sent_at) FROM alert_log WHERE monitor_name = %s AND BINARY "
+                    "monitor_name = BINARY %s), last_alert_sent) "  # noqa: S608
+                    f"WHERE name = %s {shared}",
+                    (old, own, old, old, own),
+                )
+        if new != old:
+            await cur.execute(
+                "UPDATE monitors SET name = %s WHERE name = %s", (new, old)
+            )
+        for table in children:
+            await cur.execute(
+                f"UPDATE {table} SET monitor_name = %s "  # noqa: S608
+                "WHERE monitor_name = %s AND BINARY monitor_name != BINARY %s",
+                (new, new, new),
+            )
+
+
+# --------------------------------------------------------------------------------------
+async def _migrate_name_collation(cur) -> None:
+    """Make the monitor name columns of an existing database compare exactly.
+
+    Only the tables that exist are changed. An older database lacks some, and they are
+    created afterwards. The foreign keys are dropped while the columns change, and
+    added again. Every step can be run again, so a start that was interrupted part way
+    finishes the next time.
+    """
+    await cur.execute(
+        "SELECT TABLE_NAME, COLUMN_NAME, COLLATION_NAME "
+        "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() "
+        "AND COLUMN_NAME IN ('name', 'monitor_name')"
+    )
+    wanted = {"monitors", *_NAME_CHILDREN}
+    columns = [row for row in await cur.fetchall() if row[0] in wanted]
+    collations = [collation for _, _, collation in columns]
+    changing = [
+        (table, column)
+        for table, column, collation in columns
+        if collation != _NAME_COLLATION
+    ]
+    tables = {row[0] for row in columns}
+    if "monitors" not in tables:
+        return  # a new database
+    keys = [(table, key) for table, key in _NAME_FOREIGN_KEYS if table in tables]
+    await cur.execute(
+        "SELECT CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS "
+        "WHERE TABLE_SCHEMA = DATABASE() AND CONSTRAINT_TYPE = 'FOREIGN KEY'"
+    )
+    present = {row[0] for row in await cur.fetchall()}
+    missing = [key for _, key in keys if key not in present]
+    if not changing and not missing:
+        return
+
+    configured = configured_monitor_names()
+    unchanged = not any(c == _NAME_COLLATION for c in collations)
+    if configured is None and unchanged and "monitors" in tables:
+        await _require_readable_names(cur)
+
+    logger.info(
+        "Changing how monitor names are compared. This can take a while with a long "
+        "history."
+    )
+    for table, key in keys:
+        if key in present:
+            await cur.execute(f"ALTER TABLE {table} DROP FOREIGN KEY {key}")
+
+    # The names are matched before any column changes, so they are compared the way
+    # this database has compared them until now. Once a column has changed, this has
+    # been done.
+    if unchanged:
+        # In one transaction, so a start that is interrupted leaves the names as they
+        # were, and the next one chooses from the same rows.
+        await cur.connection.begin()
+        try:
+            await _unify_name_spellings(cur, tables, configured or [])
+        except BaseException:
+            await cur.connection.rollback()
+            raise
+        await cur.connection.commit()
+
+    for table, column in changing:
+        await cur.execute(
+            f"ALTER TABLE {table} MODIFY {column} VARCHAR(255) "
+            f"CHARACTER SET utf8mb4 COLLATE {_NAME_COLLATION} NOT NULL"
+        )
+    for table, key in keys:
+        await cur.execute(
+            f"ALTER TABLE {table} ADD CONSTRAINT {key} FOREIGN KEY (monitor_name) "
+            "REFERENCES monitors(name) ON DELETE CASCADE"
+        )
+    logger.info("Monitor names are now compared exactly")
+
+
 # --------------------------------------------------------------------------------------
 async def init_schema() -> None:
     """Create tables if they don't exist."""
@@ -332,6 +568,9 @@ async def init_schema() -> None:
         raise RuntimeError("DB pool not initialised -- call init_pool() first")
     async with _pool.acquire() as conn:
         async with conn.cursor() as cur:
+            # Before the tables are created, because a table this database doesn't
+            # have yet can only refer to a name column that already compares exactly.
+            await _migrate_name_collation(cur)
             # CREATE ... IF NOT EXISTS on something that already exists is
             # answered with a harmless note, which the driver turns into a
             # Python warning on every start. Those warnings are ignored for
@@ -1094,45 +1333,69 @@ async def _subtract_from_check_total(cur, deleted: int) -> None:
     )
 
 
+async def _lock_check_total(cur) -> None:
+    """Take the lock on the counter that insert_check() takes before it adds a row.
+
+    A DELETE on checks also locks the gap before the first row it removes, which is
+    where the next check of another monitor goes. Taken in the other order, a check
+    that holds the counter and waits for the gap, and a delete that holds the gap and
+    waits for the counter, would be a deadlock, and MariaDB would fail one of them.
+    """
+    await cur.execute("SELECT total FROM check_total WHERE id = 1 FOR UPDATE")
+    await cur.fetchone()
+
+
+# The most checks deleted in one transaction. Every new check waits for the counter
+# while one runs, so a long history is deleted in many short ones.
+_DELETE_BATCH = 5000
+
+
+# --------------------------------------------------------------------------------------
+async def _delete_checks(monitor_name: str, before: datetime | None) -> None:
+    """Delete a monitor's checks, all of them or the ones older than `before`, and
+    take them off the counter in the same transaction."""
+    sql = (
+        "DELETE FROM checks WHERE monitor_name = %s AND check_time < %s "
+        "ORDER BY check_time LIMIT %s"
+    )
+    params: tuple = (monitor_name, before, _DELETE_BATCH)
+    if before is None:
+        sql = "DELETE FROM checks WHERE monitor_name = %s ORDER BY check_time LIMIT %s"
+        params = (monitor_name, _DELETE_BATCH)
+    deleted = _DELETE_BATCH
+    while deleted >= _DELETE_BATCH:
+        async with transaction() as conn:
+            async with conn.cursor() as cur:
+                await _lock_check_total(cur)
+                await cur.execute(sql, params)
+                deleted = cur.rowcount
+                if deleted:
+                    await _subtract_from_check_total(cur, deleted)
+
+
 # --------------------------------------------------------------------------------------
 async def prune_old_checks(monitor_name: str, retention_days: int) -> None:
     """Delete checks older than retention_days for a monitor."""
     if _pool is None:
         raise RuntimeError("DB pool not initialised")
     cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
+    await _delete_checks(monitor_name, cutoff)
     async with _pool.acquire() as conn:
-        # One transaction, so the counter never disagrees with the table.
-        await conn.begin()
-        try:
-            async with conn.cursor() as cur:
-                await cur.execute(
-                    "DELETE FROM checks WHERE monitor_name = %s AND check_time < %s",
-                    (monitor_name, cutoff),
-                )
-                deleted = cur.rowcount
-                # The hour the cutoff falls in stays: part of it is still in
-                # `checks`, and the summary should keep the whole hour's counts.
-                await cur.execute(
-                    "DELETE FROM check_hourly "
-                    "WHERE monitor_name = %s AND hour_start < %s",
-                    (monitor_name, hour_floor(cutoff)),
-                )
-                await cur.execute(
-                    "DELETE FROM alert_log WHERE monitor_name = %s AND sent_at < %s",
-                    (monitor_name, cutoff),
-                )
-                if deleted:
-                    await _subtract_from_check_total(cur, deleted)
-        except BaseException:
-            await conn.rollback()
-            raise
-        else:
-            await conn.commit()
+        async with conn.cursor() as cur:
+            # The hour the cutoff falls in stays: part of it is still in
+            # `checks`, and the summary should keep the whole hour's counts.
+            await cur.execute(
+                "DELETE FROM check_hourly "
+                "WHERE monitor_name = %s AND hour_start < %s",
+                (monitor_name, hour_floor(cutoff)),
+            )
+            await cur.execute(
+                "DELETE FROM alert_log WHERE monitor_name = %s AND sent_at < %s",
+                (monitor_name, cutoff),
+            )
     logger.debug(
         "Pruned checks older than %s for '%s'", cutoff, monitor_name
     )
-
-
 
 
 # --------------------------------------------------------------------------------------
@@ -1214,29 +1477,34 @@ async def get_all_monitor_names() -> list[str]:
 
 # --------------------------------------------------------------------------------------
 async def delete_monitor(name: str) -> None:
-    """Delete a monitor and all its checks (CASCADE handles check rows).
+    """Delete a monitor and everything recorded for it.
 
-    The checks table has ON DELETE CASCADE on the foreign key to monitors,
-    so deleting the monitor row automatically removes all its check history.
+    Its checks are deleted first, because the server does not say how many rows ON
+    DELETE CASCADE removed, and check_total needs the number. The cascade removes the
+    rest: its hourly summary and its alert log.
+
+    Nothing here reads without a lock. With innodb_snapshot_isolation, which MariaDB
+    11.6 and newer turn on, a plain SELECT fixes what the transaction sees, and
+    changing check_total afterward fails (error 1020) if any other monitor was
+    checked in between.
     """
     if _pool is None:
         raise RuntimeError("DB pool not initialised")
-    async with _pool.acquire() as conn:
-        await conn.begin()
-        try:
-            async with conn.cursor() as cur:
-                await cur.execute(
-                    "SELECT COUNT(*) FROM checks WHERE monitor_name = %s", (name,)
-                )
-                row = await cur.fetchone()
-                await cur.execute("DELETE FROM monitors WHERE name = %s", (name,))
-                if row and row[0]:
-                    await _subtract_from_check_total(cur, row[0])
-        except BaseException:
-            await conn.rollback()
-            raise
-        else:
-            await conn.commit()
+    await _delete_checks(name, None)
+    async with transaction() as conn:
+        async with conn.cursor() as cur:
+            # The same order as a check that is being saved: the monitor, then the
+            # counter. Holding the monitor keeps such a check from adding a row.
+            await cur.execute(
+                "SELECT name FROM monitors WHERE name = %s FOR UPDATE", (name,)
+            )
+            await cur.fetchone()
+            await _lock_check_total(cur)
+            await cur.execute("DELETE FROM checks WHERE monitor_name = %s", (name,))
+            deleted = cur.rowcount
+            await cur.execute("DELETE FROM monitors WHERE name = %s", (name,))
+            if deleted:
+                await _subtract_from_check_total(cur, deleted)
     logger.info(
         "Deleted monitor '%s' and associated checks (config removal cleanup)",
         name,

@@ -8,16 +8,22 @@ alerts.py - Sends email and push alerts when a monitor changes state.
 import asyncio
 import base64
 import logging
+import re
+import socket
+import ssl
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from email.headerregistry import Address
 from email.message import EmailMessage
 from urllib.parse import urlencode
 
 import aiosmtplib
 import httpx
 
-from src import db
+from src import db, warning_log
 from src.config import email_recipient_config, entry_applies_to_monitor
 from src.i18n import get_translations
+from src.log_safety import scrub, scrubbed_email_error, scrubbed_error
 from src.monitors.base import is_up
 from src.state import MonitorState
 
@@ -32,6 +38,60 @@ def _t(config: dict):
 
 
 # --------------------------------------------------------------------------------------
+def _fence_safe(text: str) -> str:
+    """Make text safe to put inside a code fence. A backtick in it would close
+    the fence early, and everything after it would be shown as ordinary
+    message text, with links and mentions active. Each backtick becomes an
+    apostrophe."""
+    return text.replace("`", "'")
+
+
+# --------------------------------------------------------------------------------------
+def slack_escape(text: str) -> str:
+    """Text for a Slack message. Slack reads `<...>` in message text as a link, a
+    mention of a person, or `<!channel>` and `<!here>`, even inside a code box,
+    and reads `&` as the start of an entity, so those three characters are
+    replaced with the entities Slack asks for. Slack shows them as written."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+# Telegram's Markdown mode treats these characters as the start of formatting.
+_TELEGRAM_SPECIAL = "_*`["
+
+
+# --------------------------------------------------------------------------------------
+def _bold_run(run: str) -> str:
+    """A run of text in Telegram bold, with any space at either end left outside
+    the markers, and nothing at all for an empty run or one that is only spaces."""
+    core = run.strip()
+    if not core:
+        return run
+    start = len(run) - len(run.lstrip())
+    return f"{run[:start]}*{core}*{run[start + len(core):]}"
+
+
+# --------------------------------------------------------------------------------------
+def _telegram_bold(text: str) -> str:
+    """The text in bold, for Telegram's Markdown mode. A character that starts
+    formatting is escaped with a backslash, and Telegram does not allow that
+    inside bold, so the bold is closed before it and opened again after it
+    (*my*\\_*site*). A message Telegram cannot parse is refused as a whole, so
+    one underscore in a monitor name would otherwise lose the alert. A
+    backslash cannot be escaped reliably, so it is shown as a look-alike."""
+    out: list[str] = []
+    run: list[str] = []
+    for char in text.replace("\\", "\u29f5"):
+        if char in _TELEGRAM_SPECIAL:
+            out.append(_bold_run("".join(run)))
+            run = []
+            out.append("\\" + char)
+        else:
+            run.append(char)
+    out.append(_bold_run("".join(run)))
+    return "".join(out)
+
+
+# --------------------------------------------------------------------------------------
 def _build_markdown_alert_text(
     monitor_name: str,
     status: str,
@@ -41,28 +101,63 @@ def _build_markdown_alert_text(
     bold: str,
     multiline_fence: bool,
     expected_status: int | None = None,
+    telegram: bool = False,
+    slack: bool = False,
 ) -> str:
     """Build the up/down message body shared by discord, mattermost,
     rocketchat, slack, and telegram. They differ only in bold-marker style
     (`**` vs `*`) and code-fence formatting, which are parameters here, so all
-    five channels stay in sync."""
+    five channels stay in sync. Telegram also needs the name escaped for its
+    own Markdown rules, and Slack needs `&`, `<`, and `>` written as entities.
+    The error is plain text inside a code block, where Telegram's Markdown mode
+    takes everything as written."""
+    if telegram:
+        shown = _telegram_bold(monitor_name)
+    elif slack:
+        shown = f"{bold}{slack_escape(monitor_name)}{bold}"
+    else:
+        shown = f"{bold}{monitor_name}{bold}"
     if is_up(status, expected_status):
         # Guarded the same way the DOWN path below already guards it: a
         # None response_ms here would raise TypeError from inside
         # dispatch_alerts, which run_check catches and logs -- so the
         # recovery alert would be silently dropped rather than sent.
-        text = f"✅ {bold}{monitor_name}{bold} {bold}{t.gettext('is UP')}{bold}"
+        text = f"✅ {shown} {bold}{t.gettext('is UP')}{bold}"
         if response_ms is not None:
             text += f" — {response_ms:.0f}ms"
         return text
 
-    text = f"🔴 {bold}{monitor_name}{bold} {bold}{t.gettext('is DOWN')}{bold}"
+    text = f"🔴 {shown} {bold}{t.gettext('is DOWN')}{bold}"
     if error:
-        snippet = error[:500]
+        snippet = _fence_safe(error[:500])
+        if slack:
+            snippet = slack_escape(snippet)
         text += f"\n```\n{snippet}\n```" if multiline_fence else f"\n```{snippet}```"
     if response_ms is not None:
         text += f"\n{t.gettext('Latency:')} {response_ms:.0f}ms"
     return text
+
+
+# --------------------------------------------------------------------------------------
+def header_text(text: str) -> str:
+    """Text for an HTTP header value. A header can only carry printable ASCII,
+    so text with other characters (an accent, an emoji, a translated word, a
+    line break) is sent encoded as RFC 2047, which ntfy decodes. Sent as it
+    is, the request would fail and the alert would never leave."""
+    if text.isascii() and text.isprintable():
+        return text
+    return "=?UTF-8?B?" + base64.b64encode(text.encode("utf-8")).decode() + "?="
+
+
+# --------------------------------------------------------------------------------------
+def from_header(email_config: dict) -> Address:
+    """The From header of an email. Address quotes a name that has a comma, a
+    parenthesis, an @, or another character with a meaning in the header, which would
+    otherwise change the sender address."""
+    return Address(
+        display_name=email_config.get("from_name", "Uptime Herald"),
+        addr_spec=email_config["from"],
+    )
 
 
 # --------------------------------------------------------------------------------------
@@ -142,9 +237,7 @@ async def send_email_alert(
         )
 
     message = EmailMessage()
-    from_addr = email_config["from"]
-    from_name = email_config.get("from_name", "Uptime Herald")
-    message["From"] = f"{from_name} <{from_addr}>"
+    message["From"] = from_header(email_config)
     message["To"] = ", ".join(email_config["to"])
     message["Subject"] = subject
     message.set_content(body)
@@ -162,10 +255,231 @@ async def send_email_alert(
         logger.info(
             "Email alert sent for '%s', monitor status: %s", monitor_name, status
         )
+        warning_log.recent.resolve(email_topic(email_config))
         return True
     except Exception as e:
-        logger.error("Failed to send email alert for '%s': %s", monitor_name, e)
+        logger.error(
+            "Failed to send email alert for '%s': %s", monitor_name,
+            scrubbed_email_error(e, email_config),
+            extra={
+                "topic": email_topic(email_config), "tell": _email_failed(e),
+                "answer": type(e).__name__,
+            },
+        )
         return False
+
+
+# --------------------------------------------------------------------------------------
+def _errors_behind(error: BaseException) -> list[BaseException]:
+    """The error, those that caused it, and those grouped in any of them."""
+    found: list[BaseException] = []
+    waiting = [error]
+    while waiting and len(found) < 20:
+        current = waiting.pop(0)
+        found.append(current)
+        behind = current.__cause__ or current.__context__
+        waiting.extend([behind] if behind is not None else [])
+        waiting.extend(getattr(current, "exceptions", ()))
+    return found
+
+
+# A name that can't be looked up, as socket.getaddrinfo() numbers it.
+_LOOKUP_ERRORS = {socket.EAI_NONAME, socket.EAI_AGAIN, socket.EAI_FAIL}
+
+
+def N_(text: str) -> str:
+    """Mark text for translation where it is used later (see system_notice)."""
+    return text
+
+
+# What kind of error means what. The first that matches is used.
+_REASONS: tuple[tuple[tuple[type[BaseException], ...], str], ...] = (
+    ((aiosmtplib.SMTPAuthenticationError,), N_("the server refused the login")),
+    ((aiosmtplib.SMTPRecipientsRefused,), N_("the server refused the recipients")),
+    ((TimeoutError, httpx.TimeoutException), N_("it did not answer in time")),
+    ((ssl.SSLCertVerificationError,), N_("its certificate was not accepted")),
+    ((ssl.SSLError,), N_("the secure connection failed")),
+    ((socket.gaierror,), N_("its address could not be found")),
+    ((ConnectionRefusedError,), N_("the connection was refused")),
+)
+
+
+# The connection was made and then lost, or the answer could not be read, so the
+# service can't be said to be unreachable.
+_REACHED = (
+    aiosmtplib.SMTPServerDisconnected, httpx.ReadError, httpx.RemoteProtocolError,
+    httpx.WriteError,
+)
+
+
+def _why(error: BaseException) -> str:
+    """Why an alert could not be sent, in words that repeat none of the error's own
+    text, which can hold a secret."""
+    behind = _errors_behind(error)
+    if any(isinstance(e, OSError) and e.errno in _LOOKUP_ERRORS for e in behind):
+        return N_("its address could not be found")
+    for kinds, reason in _REASONS:
+        if any(isinstance(e, kinds) for e in behind):
+            return reason
+    for e in behind:
+        if isinstance(e, aiosmtplib.SMTPResponseException):
+            return N_("the server refused it")
+    if any(isinstance(e, _REACHED) for e in behind):
+        return N_("see the container logs")
+    if any(isinstance(e, (OSError, httpx.TransportError)) for e in behind):
+        return N_("it could not be reached")
+    return N_("see the container logs")
+
+
+# What the other alerts are told is kept as a text and its values, so that the notice
+# can be written in the configured language.
+def _email_failed(error: BaseException) -> tuple[str, dict]:
+    return N_("The email alert could not be sent: {reason}"), {"reason": _why(error)}
+
+
+# --------------------------------------------------------------------------------------
+def alert_name(channel: dict) -> str:
+    return str(channel.get("name", "?"))
+
+
+def push_topic(channel: dict) -> str:
+    """The /api/warnings topic of a push alert's failures."""
+    return f"push:{alert_name(channel)}"
+
+
+def email_topic(recipient: dict) -> str:
+    """The /api/warnings topic of the failures of one email recipients entry. Two
+    entries can have the same addresses for different monitors."""
+    return "email:" + repr([recipient.get(k) for k in ("to", "monitors", "tags")])
+
+
+def _push_values(channel: dict, **values: object) -> dict:
+    return {
+        "name": alert_name(channel), "type": channel.get("type", "generic"), **values,
+    }
+
+
+# The error messages that push alert services are known to send. Only these are shown
+# outside the container logs. Anything else a service sends back can repeat what it was
+# sent, including a secret or a monitor name, in a form that can't be recognized.
+_KNOWN_ERRORS: dict[str, tuple[str, ...]] = {
+    "slack": (
+        "action_prohibited", "channel_is_archived", "channel_not_found",
+        "invalid_payload", "invalid_token", "no_service", "no_service_id", "no_team",
+        "no_text", "posting_to_general_channel_denied", "too_many_attachments",
+        "user_not_found",
+    ),
+    "discord": (
+        "Invalid Webhook Token", "Unknown Channel", "Unknown Webhook",
+        "You are being rate limited",
+    ),
+    "telegram": (
+        "bot was blocked by the user", "bot was kicked", "chat not found",
+        "message is too long", "not enough rights", "Too Many Requests",
+        "Unauthorized",
+    ),
+    "ntfy": ("forbidden", "limit reached", "unauthorized"),
+}
+
+# Each is one literal, which the extraction of translatable text needs.
+_REFUSED_KNOWN = N_(
+    "Push alert '{name}' ({type}) was refused with status code {status}. "
+    "The error message from the service is {error}."
+)
+_REFUSED_OTHER = N_(
+    "Push alert '{name}' ({type}) was refused with status code {status}. "
+    "The error message from the service is available in the Uptime Herald "
+    "container logs."
+)
+
+
+def _known_error(channel: dict, answer: str) -> str | None:
+    """The known error message that a service's answer holds, if it holds one."""
+    for known in _KNOWN_ERRORS.get(channel.get("type", "generic"), ()):
+        if re.search(rf"(?<!\w){re.escape(known)}(?!\w)", answer, re.IGNORECASE):
+            return known
+    return None
+
+
+def _without_name(answer: str, monitor_name: str) -> str:
+    """The answer with the monitor's name cut where it stands as a word."""
+    if not monitor_name:
+        return answer
+    return re.sub(rf"(?<!\w){re.escape(monitor_name)}(?!\w)", "", answer)
+
+
+# --------------------------------------------------------------------------------------
+def log_push_refused(
+    channel: dict, status_code: int, answer: str, *urls: str, tell: bool = True,
+    monitor_name: str = "",
+) -> None:
+    """Log that a push alert service refused a message.
+
+    The container logs get the service's answer, with the secrets that were sent to
+    the service replaced, and cut to 1000 characters after that, so a secret is never
+    cut in half and left behind. /api/warnings and the notice to the other alerts hold
+    only an error message from _KNOWN_ERRORS. With `tell`, the other alerts are told
+    that this one is failing.
+    """
+    shown = scrub(answer, channel, *urls)[:1000]
+    known = _known_error(channel, answer[:4000])
+    template = _REFUSED_KNOWN if known else _REFUSED_OTHER
+    values = _push_values(channel, status=status_code, error=known)
+    logger.warning(
+        "Push alert '%s' (%s) returned %s: %s",
+        alert_name(channel), channel.get("type", "generic"), status_code, shown,
+        extra={
+            "topic": push_topic(channel),
+            "public": _safe_format(template, **values),
+            "tell": (template, values) if tell else "",
+            # A different answer is written to the container logs again.
+            # A service can send the monitor's name back, which would make every
+            # monitor's refusal read as a new answer.
+            "answer": known or _without_name(shown, monitor_name),
+            "notice": not tell,
+        },
+    )
+
+
+def log_push_failed(channel: dict, monitor_name: str, error: Exception) -> None:
+    """Log that a push alert could not be sent at all."""
+    logger.error(
+        "Push alert '%s' (%s) could not be sent for '%s': %s",
+        alert_name(channel), channel.get("type", "generic"), monitor_name,
+        scrubbed_error(error, channel),
+        extra={
+            "topic": push_topic(channel),
+            # A different kind of error is written to the container logs again.
+            "answer": type(error).__name__,
+            "tell": (
+                N_("Push alert '{name}' ({type}) could not be sent: {reason}"),
+                _push_values(channel, reason=_why(error)),
+            ),
+        },
+    )
+
+
+def push_accepted(channel: dict) -> None:
+    """A send to the alert succeeded, so its failure is no longer a warning."""
+    warning_log.recent.resolve(push_topic(channel))
+
+
+# A push alert ends after this many seconds, whatever the service does. The timeout of
+# a request applies to each step of it, so an answer that keeps arriving a little at a
+# time never reaches that one, and the monitor would not be checked again.
+PUSH_LIMIT_SECONDS = 60
+
+
+@asynccontextmanager
+async def push_limit():
+    """Stop a push alert that takes longer than PUSH_LIMIT_SECONDS."""
+    try:
+        async with asyncio.timeout(PUSH_LIMIT_SECONDS):
+            yield
+    except TimeoutError:
+        raise TimeoutError(
+            f"no complete answer within {PUSH_LIMIT_SECONDS} seconds"
+        ) from None
 
 
 # --------------------------------------------------------------------------------------
@@ -225,7 +539,8 @@ async def send_push_alert(
             monitor_name, status, error, response_ms, t,
             bold="**", multiline_fence=False, expected_status=expected_status,
         )
-        payload = {"content": content}
+        # An empty `parse` list switches off every ping the text could cause.
+        payload = {"content": content, "allowed_mentions": {"parse": []}}
     elif channel_type in ("mattermost", "rocketchat", "rocket.chat"):
         text = _build_markdown_alert_text(
             monitor_name, status, error, response_ms, t,
@@ -236,6 +551,7 @@ async def send_push_alert(
         text = _build_markdown_alert_text(
             monitor_name, status, error, response_ms, t,
             bold="*", multiline_fence=True, expected_status=expected_status,
+            slack=True,
         )
         payload = {"text": text}
     else:
@@ -251,11 +567,12 @@ async def send_push_alert(
         async with httpx.AsyncClient(timeout=httpx.Timeout(10)) as client:
             response = await client.post(url, json=payload)
             if response.status_code >= 400:
-                logger.warning(
-                    "Push alert to %s channel returned %s: %s",
-                    channel_type, response.status_code, response.text[:200],
+                log_push_refused(
+                    channel, response.status_code, response.text, url,
+                    monitor_name=monitor_name,
                 )
                 return False
+            push_accepted(channel)
             logger.info(
                 "Push alert sent for '%s' (%s), monitor status: %s",
                 monitor_name, channel_type, status,
@@ -264,10 +581,7 @@ async def send_push_alert(
     except Exception as e:
         # Don't log `url` — webhook URLs for discord/slack/mattermost embed
         # a bearer-equivalent secret token directly in the path.
-        logger.error(
-            "Failed to send push alert for '%s' via %s channel: %s",
-            monitor_name, channel_type, e,
-        )
+        log_push_failed(channel, monitor_name, e)
         return False
 
 
@@ -291,6 +605,7 @@ async def _send_telegram(
     text = _build_markdown_alert_text(
         monitor_name, status, error, response_ms, t,
         bold="*", multiline_fence=True, expected_status=expected_status,
+        telegram=True,
     )
 
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
@@ -304,21 +619,19 @@ async def _send_telegram(
         async with httpx.AsyncClient(timeout=httpx.Timeout(10)) as client:
             response = await client.post(url, json=payload)
             if response.status_code >= 400:
-                logger.warning(
-                    "Telegram push alert returned %s: %s",
-                    response.status_code, response.text[:200],
+                log_push_refused(
+                    channel, response.status_code, response.text, url,
+                    monitor_name=monitor_name,
                 )
                 return False
+            push_accepted(channel)
             logger.info(
                 "Telegram push alert sent for '%s', monitor status: %s",
                 monitor_name, status,
             )
             return True
     except Exception as e:
-        logger.error(
-            "Failed to send Telegram push alert for '%s': %s",
-            monitor_name, e,
-        )
+        log_push_failed(channel, monitor_name, e)
         return False
 
 
@@ -363,7 +676,7 @@ async def _send_ntfy(
             body += f"\n{t.gettext('Latency:')} {response_ms:.0f}ms"
 
     headers = {
-        "Title": title,
+        "Title": header_text(title),
         "Priority": priority,
     }
 
@@ -381,11 +694,12 @@ async def _send_ntfy(
                 headers=headers,
             )
             if response.status_code >= 400:
-                logger.warning(
-                    "ntfy push alert returned %s: %s",
-                    response.status_code, response.text[:200],
+                log_push_refused(
+                    channel, response.status_code, response.text, url,
+                    monitor_name=monitor_name,
                 )
                 return False
+            push_accepted(channel)
             logger.info(
                 "ntfy push alert sent for '%s', monitor status: %s",
                 monitor_name, status,
@@ -394,10 +708,7 @@ async def _send_ntfy(
     except Exception as e:
         # Don't log `url` — ntfy topic URLs act as an unlisted-secret auth
         # mechanism on the public ntfy.sh service.
-        logger.error(
-            "Failed to send ntfy push alert for '%s': %s",
-            monitor_name, e,
-        )
+        log_push_failed(channel, monitor_name, e)
         return False
 
 
@@ -492,21 +803,19 @@ async def _send_callmebot(
         async with httpx.AsyncClient(timeout=httpx.Timeout(10)) as client:
             response = await client.get(url)
             if not callmebot_accepted(response.status_code, response.text):
-                logger.warning(
-                    "CallMeBot push alert returned %s: %s",
-                    response.status_code, response.text[:200],
+                log_push_refused(
+                    channel, response.status_code, response.text, url,
+                    monitor_name=monitor_name,
                 )
                 return False
+            push_accepted(channel)
             logger.info(
                 "CallMeBot push alert sent for '%s' (%s), monitor status: %s",
                 monitor_name, channel_type, status,
             )
             return True
     except Exception as e:
-        logger.error(
-            "Failed to send CallMeBot push alert for '%s': %s",
-            monitor_name, e,
-        )
+        log_push_failed(channel, monitor_name, e)
         return False
 
 
@@ -528,6 +837,7 @@ async def _dispatch_email_alert(
     response_ms: float,
     expected_status: int | None = None,
     monitor_tags: set | None = None,
+    accepted: list | None = None,
 ) -> bool | None:
     """Send the email alert to each of its recipients entries that is on and
     for this monitor, isolating failures.
@@ -539,7 +849,7 @@ async def _dispatch_email_alert(
 
     Returns None if no entry is on and for this monitor (not attempted),
     otherwise True if every attempted send was accepted and False if any was
-    not.
+    not. The result of each entry is also added to `accepted`.
     """
     email_config = config.get("alerts", {}).get("email", {})
     results = []
@@ -559,9 +869,16 @@ async def _dispatch_email_alert(
         except Exception as e:
             logger.error(
                 "Email alert dispatch failed for '%s' (recipients[%d]): %s",
-                monitor_name, index, e,
+                monitor_name, index,
+                scrubbed_email_error(e, config["alerts"]["email"]),
+                extra={
+                    "topic": email_topic(recipient), "tell": _email_failed(e),
+                    "answer": type(e).__name__,
+                },
             )
             results.append(False)
+    if accepted is not None:
+        accepted.extend(results)
     if not results:
         return None
     return all(results)
@@ -615,21 +932,44 @@ async def _dispatch_push_alert_channel(
     if not _channel_applies(channel, monitor_name, monitor_tags):
         return None
     try:
-        return await send_push_alert(
-            channel=channel,
-            monitor_name=monitor_name,
-            status=new_status,
-            error=error,
-            response_ms=response_ms,
-            config=config,
-            expected_status=expected_status,
-        )
+        async with push_limit():
+            return await send_push_alert(
+                channel=channel,
+                monitor_name=monitor_name,
+                status=new_status,
+                error=error,
+                response_ms=response_ms,
+                config=config,
+                expected_status=expected_status,
+            )
     except Exception as e:
-        logger.error(
-            "Push alert dispatch failed for '%s' on %s channel: %s",
-            monitor_name, channel.get("type", "generic"), e,
-        )
+        log_push_failed(channel, monitor_name, e)
         return False
+
+
+# --------------------------------------------------------------------------------------
+def _report_delivery(
+    monitor_name: str, attempted: list, email_accepted: bool, recovered: bool
+) -> None:
+    """Log that no channel accepted an alert.
+
+    This stays out of /api/warnings. Why a channel fails is listed there once for each
+    push alert and email entry, however many monitors it affects.
+    """
+    # `attempted` has the email channel as failed when any recipients entry failed,
+    # so `email_accepted` says whether one of them took the alert.
+    if any(attempted) or email_accepted:
+        return
+    # A recovery alert is sent once. A down alert is repeated while the monitor is down.
+    then = (
+        "the recovery alert is not sent again" if recovered
+        else "will retry on the normal cooldown schedule"
+    )
+    # Not a warning: the warning of each channel that failed says why.
+    logger.debug(
+        "All %d attempted alert channel(s) failed for '%s' — %s",
+        len(attempted), monitor_name, then,
+    )
 
 
 # --------------------------------------------------------------------------------------
@@ -686,10 +1026,11 @@ async def dispatch_alerts(
     # the per-channel False result. The individual dispatchers already catch
     # and log their own transport errors, so anything arriving here is
     # unexpected and worth its own log line.
+    email_accepted: list = []
     coros = [
         _dispatch_email_alert(
             config, monitor_name, new_status, error, response_ms, expected_status,
-            monitor_tags,
+            monitor_tags, email_accepted,
         )
     ]
     coros += [
@@ -748,12 +1089,10 @@ async def dispatch_alerts(
             monitor_name,
         )
         return
-    if not any(attempted):
-        logger.warning(
-            "All %d attempted alert channel(s) failed for '%s' — will "
-            "retry on the normal cooldown schedule",
-            len(attempted), monitor_name,
-        )
+    _report_delivery(
+        monitor_name, attempted, any(email_accepted),
+        recovered=is_up(new_status, expected_status),
+    )
 
     state.last_alert_sent = datetime.now(timezone.utc).isoformat()
     # Persist immediately — callers save `state` before dispatch_alerts()

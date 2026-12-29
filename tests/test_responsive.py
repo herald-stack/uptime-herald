@@ -552,6 +552,72 @@ def test_desktop_back_then_forward_returns_to_the_same_monitor(responsive_page):
 # dropdown, so this can never make things worse, only better where it's
 # supported.
 
+# --- An answer that arrives after another monitor was opened --------------------------
+
+# Answers for web-server take 400 ms and the ones for db-server come at once.
+_SLOW_FIRST_MONITOR = """() => {
+    const real = window.fetch;
+    window.fetch = (url, options) => real(url, options).then(r => new Promise(
+        done => setTimeout(() => done(r), url.includes('web-server') ? 400 : 0)
+    ));
+}"""
+
+
+@pytest.mark.parametrize("width, shell, panel", [
+    (DESKTOP_WIDTH, ".layout", "#detail-panel"),
+    (MOBILE_WIDTH, ".mobile-shell", "#mobile-detail-view"),
+])
+def test_a_slow_answer_does_not_replace_the_monitor_opened_after_it(
+    responsive_page, rendered_pages, width, shell, panel,
+):
+    page = responsive_page
+    page.set_viewport_size({"width": width, "height": 900})
+    page.route("**/monitor/db-server", lambda route: route.fulfill(
+        status=200, content_type="text/html",
+        body='<div class="detail-view" data-monitor="db-server">db-server</div>',
+    ))
+    page.evaluate(_SLOW_FIRST_MONITOR)
+    page.evaluate("""(shell) => {
+        for (const name of ['web-server', 'db-server'])
+            document.querySelector(`${shell} [data-name="${name}"]`).onclick();
+    }""", shell)
+    page.wait_for_timeout(900)
+    shown = page.get_attribute(f"{panel} .detail-view", "data-monitor")
+    assert shown == "db-server"
+
+
+def test_a_slow_check_log_is_not_shown_under_another_monitor(
+    responsive_page, rendered_pages,
+):
+    page = responsive_page
+    page.set_viewport_size({"width": DESKTOP_WIDTH, "height": 900})
+    other = rendered_pages[1].replace("web-server", "db-server")
+    page.route("**/monitor/db-server", lambda route: route.fulfill(
+        status=200, content_type="text/html", body=other,
+    ))
+    page.route("**/api/monitor/**/checks*", lambda route: route.fulfill(
+        status=200, content_type="application/json",
+        body=(
+            '{"checks":[{"time":"' + route.request.url.split("/")[-2] + '",'
+            '"status":"up","response_ms":1.0,"details":{},"error":null}],'
+            '"total":1,"total_pages":1,"page":1}'
+        ),
+    ))
+    page.evaluate("""() => {
+        const real = window.fetch;
+        window.fetch = (url, options) => real(url, options).then(r => new Promise(
+            done => setTimeout(
+                () => done(r), url.includes('/api/monitor/web-server') ? 600 : 0)
+        ));
+    }""")
+    page.click('.layout [data-name="web-server"]')
+    page.wait_for_selector('#detail-panel [data-monitor="web-server"]')
+    page.click('.layout [data-name="db-server"]')
+    page.wait_for_selector('#detail-panel [data-monitor="db-server"]')
+    page.wait_for_timeout(1000)
+    assert "db-server" in page.inner_text("#detail-panel #checks-tbody")
+
+
 def test_filter_dropdown_option_hover_uses_theme_accent_color(responsive_page):
     responsive_page.set_viewport_size({"width": DESKTOP_WIDTH, "height": 1080})
 

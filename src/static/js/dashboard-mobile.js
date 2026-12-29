@@ -112,6 +112,8 @@ function _showMobileDetailView(name, rowEl) {
             return r.text();
         })
         .then(html => {
+            // Another view was opened while this one was loading
+            if (currentSelectedMonitor !== name) return;
             panel.innerHTML = html;
             // Scripts injected via innerHTML don't execute —
             // manually re-run them (same pattern as selectMonitor()
@@ -124,6 +126,7 @@ function _showMobileDetailView(name, rowEl) {
             });
         })
         .catch(err => {
+            if (currentSelectedMonitor !== name) return;
             panel.innerHTML = '<div class="empty-state">' + T.failed_monitor + ' ' + err.message + '</div>';
         });
 }

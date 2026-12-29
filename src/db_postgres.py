@@ -452,6 +452,36 @@ async def load_states(monitors: list[tuple[str, str]]) -> dict[str, MonitorState
 
 
 # --------------------------------------------------------------------------------------
+def is_database_outage(error: BaseException) -> bool:
+    """Whether an error means the database can't be reached or won't take changes, so
+    that it affects every monitor."""
+    if isinstance(error, (
+        asyncpg.exceptions.PostgresConnectionError,
+        asyncpg.exceptions.CannotConnectNowError,
+        asyncpg.exceptions.AdminShutdownError,
+        asyncpg.exceptions.CrashShutdownError,
+        asyncpg.exceptions.TooManyConnectionsError,
+        asyncpg.exceptions.InvalidAuthorizationSpecificationError,
+        asyncpg.exceptions.InvalidCatalogNameError,
+        asyncpg.exceptions.ReadOnlySQLTransactionError,
+        asyncpg.exceptions.DiskFullError,
+    )):
+        return True
+    if isinstance(error, asyncpg.InterfaceError):
+        return "closed" in str(error)
+    if not isinstance(error, OSError):
+        return False
+    # A refused or timed out connection is a plain OSError, the same as one from a
+    # mail server. It is the database's when it was raised while asyncpg connected.
+    trace = error.__traceback__
+    while trace is not None:
+        if "asyncpg" in trace.tb_frame.f_code.co_filename:
+            return True
+        trace = trace.tb_next
+    return False
+
+
+# --------------------------------------------------------------------------------------
 @asynccontextmanager
 async def transaction():
     """Run several writes as one atomic unit.
